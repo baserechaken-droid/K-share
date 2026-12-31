@@ -745,32 +745,33 @@ export default function App() {
       {/* Main Content Shell */}
       <div className="flex-1 flex flex-col min-w-0">
         {/* Top Bar Contract: Breadcrumb on left, 1 primary action + theme toggle on right */}
-        <header className="h-16 px-4 sm:px-6 border-b border-neutral-200 dark:border-neutral-800 bg-white/80 dark:bg-[#0B0D11]/90 backdrop-blur-sm flex items-center justify-between gap-4 sticky top-0 z-30">
-          <div className="flex items-center gap-3 min-w-0">
+        <header className="h-16 px-3 sm:px-6 border-b border-neutral-200 dark:border-neutral-800 bg-white/80 dark:bg-[#0B0D11]/90 backdrop-blur-sm flex items-center justify-between gap-2 sm:gap-4 sticky top-0 z-30">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
               aria-label="Open menu"
-              className="lg:hidden p-2 rounded-lg border border-neutral-200 dark:border-neutral-800 text-neutral-600 dark:text-neutral-300 cursor-pointer"
+              className="lg:hidden p-2 rounded-lg border border-neutral-200 dark:border-neutral-800 text-neutral-600 dark:text-neutral-300 cursor-pointer shrink-0"
             >
               <Menu className="w-4 h-4" />
             </button>
-            <div className="flex items-center gap-2 text-sm truncate">
+            <div className="flex items-center gap-1.5 sm:gap-2 text-sm truncate">
               <span className="font-display font-semibold text-neutral-900 dark:text-white lg:hidden">
                 K-SHARE
               </span>
-              <span className="text-neutral-400 lg:hidden">/</span>
+              <span className="text-neutral-400 hidden sm:inline lg:hidden">/</span>
               <span className="font-medium text-neutral-600 dark:text-neutral-400 hidden lg:inline">
                 Workspace
               </span>
               <span className="text-neutral-400 hidden lg:inline">/</span>
-              <span className="font-semibold text-neutral-900 dark:text-neutral-100 truncate">
+              <span className="font-semibold text-neutral-900 dark:text-neutral-100 truncate hidden sm:inline">
                 {currentNavLabel}
               </span>
             </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+            <PwaInstallButton variant="header" />
             <button
               type="button"
               onClick={() =>
@@ -788,10 +789,11 @@ export default function App() {
             <button
               type="button"
               onClick={() => setActiveNav('send')}
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Send className="w-3.5 h-3.5" />
-              Quick Send
+              <span className="sm:hidden">Send</span>
+              <span className="hidden sm:inline">Quick Send</span>
             </button>
           </div>
         </header>

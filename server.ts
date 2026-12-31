@@ -133,6 +133,7 @@ async function startServer(): Promise<void> {
       connectedDevices: peers.size,
       activeRooms: rooms.size,
       uptimeSeconds: Math.floor(process.uptime()),
+      appUrl: process.env.APP_URL || '',
     });
   });
 
