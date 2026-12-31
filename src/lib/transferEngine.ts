@@ -126,7 +126,7 @@ export function detectBrowserPlatform(): { platform: DevicePlatform; osVersion: 
 export class KShareTransferEngine {
   private ws: WebSocket | null = null;
   private localBc: BroadcastChannel | null = null;
-  private seq = 1;
+  private seq = Date.now() * 100;
   private reconnectAttempts = 0;
   private reconnectTimer: number | null = null;
   private heartbeatTimer: number | null = null;

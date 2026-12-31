@@ -91,6 +91,20 @@ describe('K-SHARE Protocol & Replay Protection', () => {
     expect(
       guard.validate({ senderDeviceId: 'dev-a', messageId: 'm3', seq: 2, timestamp: now - 120_000 }, now).valid
     ).toBe(false); // clock skew exceeded
+
+    // New WebSocket sessionScopeKey allows fresh sequence while still blocking replayed messageId
+    expect(
+      guard.validate({ senderDeviceId: 'dev-a', messageId: 'm4', seq: 1, timestamp: now }, now, 'conn-1').valid
+    ).toBe(true);
+    expect(
+      guard.validate({ senderDeviceId: 'dev-a', messageId: 'm5', seq: 2, timestamp: now }, now, 'conn-1').valid
+    ).toBe(true);
+    expect(
+      guard.validate({ senderDeviceId: 'dev-a', messageId: 'm6', seq: 1, timestamp: now }, now, 'conn-2').valid
+    ).toBe(true);
+    expect(
+      guard.validate({ senderDeviceId: 'dev-a', messageId: 'm5', seq: 2, timestamp: now }, now, 'conn-2').valid
+    ).toBe(false); // replayed messageId blocked across connections
   });
 });
 

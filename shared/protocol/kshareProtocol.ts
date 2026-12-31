@@ -302,7 +302,11 @@ export class ReplayProtectionWindow {
     this.maxSkewMs = maxSkewMs;
   }
 
-  validate(envelope: Pick<ProtocolEnvelope, 'senderDeviceId' | 'messageId' | 'seq' | 'timestamp'>, now = Date.now()): {
+  validate(
+    envelope: Pick<ProtocolEnvelope, 'senderDeviceId' | 'messageId' | 'seq' | 'timestamp'>,
+    now = Date.now(),
+    sessionScopeKey?: string
+  ): {
     valid: boolean;
     reason?: string;
   } {
@@ -312,16 +316,21 @@ export class ReplayProtectionWindow {
     if (this.seenMessageIds.has(envelope.messageId)) {
       return { valid: false, reason: 'Duplicate messageId detected' };
     }
-    const prevSeq = this.lastSeqByDevice.get(envelope.senderDeviceId) ?? -1;
+    const seqKey = sessionScopeKey ? `${envelope.senderDeviceId}:${sessionScopeKey}` : envelope.senderDeviceId;
+    const prevSeq = this.lastSeqByDevice.get(seqKey) ?? -1;
     if (envelope.seq <= prevSeq) {
       return { valid: false, reason: `Non-monotonic sequence number (${envelope.seq} <= ${prevSeq})` };
     }
-    this.lastSeqByDevice.set(envelope.senderDeviceId, envelope.seq);
+    this.lastSeqByDevice.set(seqKey, envelope.seq);
     this.seenMessageIds.add(envelope.messageId);
     if (this.seenMessageIds.size > 5000) {
       const oldest = this.seenMessageIds.values().next().value;
       if (oldest) this.seenMessageIds.delete(oldest);
     }
     return { valid: true };
+  }
+
+  clearScope(senderDeviceId: string, sessionScopeKey: string): void {
+    this.lastSeqByDevice.delete(`${senderDeviceId}:${sessionScopeKey}`);
   }
 }

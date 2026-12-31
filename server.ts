@@ -209,6 +209,7 @@ async function startServer(): Promise<void> {
   });
 
   wss.on('connection', (socket) => {
+    const connId = crypto.randomUUID();
     let registeredDeviceId: string | null = null;
 
     socket.on('message', (raw) => {
@@ -230,8 +231,8 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      // Replay protection validation
-      const replayCheck = replayGuard.validate(envelope);
+      // Replay protection validation scoped to this WebSocket session + global messageId deduplication
+      const replayCheck = replayGuard.validate(envelope, Date.now(), connId);
       if (!replayCheck.valid) {
         sendProtocolError(
           socket,
@@ -361,6 +362,7 @@ async function startServer(): Promise<void> {
 
     socket.on('close', () => {
       if (!registeredDeviceId) return;
+      replayGuard.clearScope(registeredDeviceId, connId);
       const existing = peers.get(registeredDeviceId);
       if (existing && existing.socket === socket) {
         const roomId = existing.descriptor.roomId;

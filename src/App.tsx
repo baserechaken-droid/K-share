@@ -206,10 +206,20 @@ export default function App() {
         await saveDeviceKeyPair(storedKeys);
       }
 
+      let tabId = sessionStorage.getItem('kshare_tab_id');
+      if (!tabId) {
+        tabId = crypto.randomUUID().slice(0, 4);
+        sessionStorage.setItem('kshare_tab_id', tabId);
+      }
+      const sessionKeys: StoredDeviceKeyPair = {
+        ...storedKeys,
+        deviceId: `${storedKeys.deviceId}-${tabId}`,
+      };
+
       const savedSettings = await loadSettings();
       let initialSettings: LocalSettingsRecord = savedSettings || {
         id: 'user-settings',
-        deviceName: `${detectBrowserPlatform().osVersion} (${storedKeys.deviceId.slice(-4)})`,
+        deviceName: `${detectBrowserPlatform().osVersion} (${tabId})`,
         roomId: 'kshare-local-mesh',
         visibility: 'everyone',
         acceptanceMode: 'always-ask',
@@ -237,7 +247,7 @@ export default function App() {
       ]);
 
       if (!mounted) return;
-      setKeys(storedKeys);
+      setKeys(sessionKeys);
       setSettings(initialSettings);
       await saveSettings(initialSettings);
       setTrustedDevices(td);
@@ -247,7 +257,7 @@ export default function App() {
 
       const { platform, osVersion } = detectBrowserPlatform();
       const engine = new KShareTransferEngine(
-        storedKeys,
+        sessionKeys,
         {
           deviceName: initialSettings.deviceName,
           platform,
@@ -725,6 +735,9 @@ export default function App() {
                 );
               })}
             </nav>
+            <div className="p-4 border-t border-neutral-200 dark:border-neutral-800">
+              <PwaInstallButton variant="sidebar" />
+            </div>
           </aside>
         </div>
       )}
@@ -844,6 +857,7 @@ export default function App() {
                       <Clipboard className="w-4 h-4" />
                       Clipboard
                     </button>
+                    <PwaInstallButton variant="compact" />
                   </div>
                 </div>
 
@@ -1698,6 +1712,19 @@ export default function App() {
                     className="w-4 h-4 rounded text-blue-600 cursor-pointer"
                   />
                 </div>
+              </div>
+
+              {/* App Installation & Share Sheet */}
+              <div className="pt-5 border-t border-neutral-200 dark:border-neutral-800 flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">
+                    App Installation &amp; System Share Sheet
+                  </h3>
+                  <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
+                    Install K-SHARE onto your device to share documents, photos, and videos directly from other apps.
+                  </p>
+                </div>
+                <PwaInstallButton variant="compact" />
               </div>
 
               {/* Native Platform Reference Status */}
