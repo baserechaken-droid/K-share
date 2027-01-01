@@ -11,15 +11,21 @@
 
 import {
   buildCanonicalSigningObject,
+  buildChunkAadString,
+  buildClipboardAadString,
   DEFAULT_CHUNK_SIZE_BYTES,
   KSHARE_MIN_SUPPORTED_VERSION,
   KSHARE_PROTOCOL_VERSION,
   ReplayProtectionWindow,
   sanitizeRelativePath,
+  selectKeyAgreementScheme,
   type ClipboardSyncPayload,
+  type CoordinatorWelcomePayload,
   type DeviceIdentityDescriptor,
   type DevicePlatform,
   type FileEntryManifest,
+  type IdentityRotatePayload,
+  type KeyAgreementScheme,
   type KShareMessageType,
   type PairChallengePayload,
   type PairConfirmPayload,
@@ -35,12 +41,15 @@ import {
   type TransferState,
   type TransferVerifiedPayload,
   type TransportType,
+  type TrustRevokePayload,
   type WebRtcSignalPayload,
 } from '../../shared/protocol/kshareProtocol.ts';
 import {
   arrayBufferToBase64,
   base64ToUint8Array,
+  computeHmacSha256Base64,
   decryptAesGcm,
+  deriveHkdfSessionKeys,
   deriveSasVerificationCode,
   deriveSharedAesKey,
   encryptAesGcm,
@@ -49,6 +58,8 @@ import {
   StreamingSha256,
   verifyCanonicalPayload,
   verifyDescriptorIdentity,
+  verifyHmacSha256Base64,
+  type DerivedSessionKeys,
   type StoredDeviceKeyPair,
 } from './cryptoEngine.ts';
 import {
@@ -120,6 +131,8 @@ export interface TransferEngineCallbacks {
   onClipboardReceived: (item: LocalClipboardItem) => void;
   onProtocolError: (err: ProtocolErrorPayload) => void;
   onHistoryUpdated: () => void;
+  onTrustRevoked?: (deviceId: string) => void;
+  onTrustedPeerRotated?: (device: TrustedDeviceRecord) => void;
 }
 
 export function detectBrowserPlatform(): { platform: DevicePlatform; osVersion: string } {
@@ -150,6 +163,7 @@ export class KShareTransferEngine {
   private bcPeersMap = new Map<string, DeviceIdentityDescriptor>();
   private manualPeersMap = new Map<string, DeviceIdentityDescriptor>();
   private trustedMap = new Map<string, TrustedDeviceRecord>();
+  private coordinatorKeys = new Map<string, string>();
   private autoAcceptTrusted = false;
   private existingFileNames = new Set<string>();
   private customCoordinatorUrl = '';
@@ -157,6 +171,21 @@ export class KShareTransferEngine {
 
   private transfers = new Map<string, ActiveTransferSession>();
   private outgoingFileSources = new Map<string, File>();
+  private outgoingSendContexts = new Map<
+    string,
+    {
+      targetId: string;
+      keyScheme: KeyAgreementScheme;
+      sessionId: string;
+      sessionSaltBase64: string;
+      nonceCounter: number;
+      hkdfKeys?: DerivedSessionKeys;
+      rawAesKey?: CryptoKey;
+      fileDigests: Record<string, string>;
+    }
+  >();
+  private verifiedFilesByTransfer = new Map<string, Map<string, TransferVerifiedPayload>>();
+  private retryAttemptedByTransfer = new Set<string>();
   private ackResolvers = new Map<string, (ack: TransferAckPayload) => void>();
   private pausedTransfers = new Set<string>();
   private cancelledTransfers = new Set<string>();
@@ -174,6 +203,8 @@ export class KShareTransferEngine {
       receivedChunksPerFile: Map<string, Set<number>>;
       lastMeasureTime: number;
       bytesSinceLastMeasure: number;
+      hkdfKeys?: DerivedSessionKeys;
+      rawAesKey?: CryptoKey;
     }
   >();
 
@@ -193,6 +224,7 @@ export class KShareTransferEngine {
       publicKeySpki: keys.signingPublicKeySpki,
       ecdhPublicKeySpki: keys.ecdhPublicKeySpki,
       fingerprint: keys.fingerprint,
+      keyEpoch: keys.keyEpoch || 1,
       protocolVersion: KSHARE_PROTOCOL_VERSION,
       minProtocolVersion: KSHARE_MIN_SUPPORTED_VERSION,
       lastSeenAt: Date.now(),
@@ -447,13 +479,51 @@ export class KShareTransferEngine {
     envelope: ProtocolEnvelope,
     sourceChannel: string
   ): Promise<boolean> {
-    // Relay server control frames are delivered over the authenticated WebSocket endpoint
+    // Coordinator welcome self-authenticates against SHA-256(publicKeySpki) === fingerprint + ECDSA signature
     if (
-      envelope.senderDeviceId === 'kshare-relay-coordinator' &&
-      sourceChannel === 'ws' &&
-      (envelope.type === 'device:list' || envelope.type === 'capability:ack' || envelope.type === 'error')
+      (envelope.senderDeviceId === 'kshare-relay-coordinator' ||
+        envelope.senderDeviceId === 'kshare-lan-coordinator') &&
+      sourceChannel === 'ws'
     ) {
-      return true;
+      if (envelope.type === 'coordinator:welcome') {
+        const welcome = envelope.payload as CoordinatorWelcomePayload;
+        if (!welcome?.publicKeySpki || !welcome?.fingerprint || !envelope.signature) {
+          return false;
+        }
+        const computedFp = await sha256Hex(base64ToUint8Array(welcome.publicKeySpki));
+        if (computedFp.toLowerCase() !== welcome.fingerprint.toLowerCase()) {
+          return false;
+        }
+        const validWelcomeSig = await verifyCanonicalPayload(
+          welcome.publicKeySpki,
+          buildCanonicalSigningObject(envelope),
+          envelope.signature
+        );
+        if (validWelcomeSig) {
+          this.coordinatorKeys.set(envelope.senderDeviceId, welcome.publicKeySpki);
+          this.coordinatorKeys.set(welcome.coordinatorId, welcome.publicKeySpki);
+        }
+        return validWelcomeSig;
+      }
+
+      if (
+        envelope.type === 'device:list' ||
+        envelope.type === 'device:departed' ||
+        envelope.type === 'capability:ack' ||
+        envelope.type === 'error'
+      ) {
+        const pinnedKey = this.coordinatorKeys.get(envelope.senderDeviceId);
+        if (pinnedKey) {
+          if (!envelope.signature) return false;
+          return await verifyCanonicalPayload(
+            pinnedKey,
+            buildCanonicalSigningObject(envelope),
+            envelope.signature
+          );
+        }
+        // Backward compatibility with v1.0 unsigned coordinator control frames only when no key was pinned
+        return envelope.protocolVersion === '1.0.0' && !envelope.signature;
+      }
     }
 
     // Enforce replay protection on direct channels (WebRTC DataChannel & BroadcastChannel)
@@ -516,6 +586,10 @@ export class KShareTransferEngine {
     }
 
     switch (envelope.type) {
+      case 'coordinator:welcome': {
+        break;
+      }
+
       case 'device:list': {
         const list = (envelope.payload as { devices: DeviceIdentityDescriptor[] })?.devices || [];
         this.wsPeersMap.clear();
@@ -525,6 +599,55 @@ export class KShareTransferEngine {
           }
         }
         this.emitMergedPeers();
+        break;
+      }
+
+      case 'device:departed': {
+        const departed = envelope.payload as { deviceId?: string };
+        if (departed?.deviceId) {
+          this.wsPeersMap.delete(departed.deviceId);
+          this.bcPeersMap.delete(departed.deviceId);
+          this.emitMergedPeers();
+        }
+        break;
+      }
+
+      case 'identity:rotate': {
+        const rot = envelope.payload as IdentityRotatePayload;
+        const prevTrusted = this.trustedMap.get(envelope.senderDeviceId);
+        if (
+          rot?.descriptor &&
+          (await verifyDescriptorIdentity(rot.descriptor)) &&
+          (!prevTrusted || prevTrusted.fingerprint === rot.previousFingerprint)
+        ) {
+          this.wsPeersMap.delete(envelope.senderDeviceId);
+          this.wsPeersMap.set(rot.descriptor.deviceId, rot.descriptor);
+          if (prevTrusted && !prevTrusted.revoked) {
+            const rotatedTrust: TrustedDeviceRecord = {
+              ...prevTrusted,
+              deviceId: rot.descriptor.deviceId,
+              deviceName: rot.descriptor.deviceName,
+              fingerprint: rot.descriptor.fingerprint,
+              publicKeySpki: rot.descriptor.publicKeySpki,
+              ecdhPublicKeySpki: rot.descriptor.ecdhPublicKeySpki,
+              lastConnectedAt: Date.now(),
+            };
+            this.trustedMap.delete(envelope.senderDeviceId);
+            this.trustedMap.set(rotatedTrust.deviceId, rotatedTrust);
+            this.callbacks.onTrustedPeerRotated?.(rotatedTrust);
+          }
+          this.emitMergedPeers();
+        }
+        break;
+      }
+
+      case 'trust:revoke': {
+        const rev = envelope.payload as TrustRevokePayload;
+        const existing = this.trustedMap.get(envelope.senderDeviceId);
+        if (existing && (!rev?.fingerprint || existing.fingerprint === rev.fingerprint)) {
+          this.trustedMap.set(envelope.senderDeviceId, { ...existing, revoked: true });
+          this.callbacks.onTrustRevoked?.(envelope.senderDeviceId);
+        }
         break;
       }
 
@@ -729,10 +852,67 @@ export class KShareTransferEngine {
         const ver = envelope.payload as TransferVerifiedPayload;
         const t = this.transfers.get(ver.transferId);
         if (t) {
-          t.state = ver.integrityValid ? 'completed' : 'failed';
-          t.errorMessage = ver.integrityValid ? undefined : 'SHA-256 verification failed on recipient';
-          this.emitTransfers();
-          await this.persistHistory(t, ver.integrityValid);
+          let verifiedMap = this.verifiedFilesByTransfer.get(ver.transferId);
+          if (!verifiedMap) {
+            verifiedMap = new Map<string, TransferVerifiedPayload>();
+            this.verifiedFilesByTransfer.set(ver.transferId, verifiedMap);
+          }
+          verifiedMap.set(ver.fileId, ver);
+
+          if (!ver.integrityValid) {
+            const sendCtx = this.outgoingSendContexts.get(ver.transferId);
+            if (
+              sendCtx &&
+              !this.retryAttemptedByTransfer.has(ver.transferId) &&
+              this.outgoingFileSources.has(`${ver.transferId}:${ver.fileId}`)
+            ) {
+              this.retryAttemptedByTransfer.add(ver.transferId);
+              verifiedMap.delete(ver.fileId);
+              t.state = 'transferring';
+              t.errorMessage = 'Recipient requested integrity retry...';
+              this.emitTransfers();
+
+              const missingMap: Record<string, number[]> = {};
+              for (const f of t.files) {
+                if (f.fileId !== ver.fileId) {
+                  missingMap[f.fileId] = Array.from({ length: f.totalChunks }, (_, idx) => idx);
+                } else if (ver.missingChunkIndices && ver.missingChunkIndices.length > 0) {
+                  const missingSet = new Set(ver.missingChunkIndices);
+                  const alreadyHave: number[] = [];
+                  for (let idx = 0; idx < f.totalChunks; idx++) {
+                    if (!missingSet.has(idx)) alreadyHave.push(idx);
+                  }
+                  missingMap[f.fileId] = alreadyHave;
+                }
+              }
+
+              void this.streamTransferChunks(
+                t,
+                sendCtx.targetId,
+                missingMap,
+                sendCtx.rawAesKey || null,
+                sendCtx.hkdfKeys || null
+              );
+              break;
+            }
+
+            t.state = 'failed';
+            t.errorMessage = 'SHA-256 verification failed on recipient';
+            this.emitTransfers();
+            await this.persistHistory(t, false);
+            break;
+          }
+
+          const allVerified =
+            t.files.length > 0 &&
+            t.files.every((f) => verifiedMap!.get(f.fileId)?.integrityValid === true);
+          if (allVerified) {
+            t.state = 'completed';
+            t.errorMessage = undefined;
+            t.estimatedSecondsRemaining = 0;
+            this.emitTransfers();
+            await this.persistHistory(t, true);
+          }
         }
         break;
       }
@@ -744,15 +924,38 @@ export class KShareTransferEngine {
         if (!trusted || trusted.revoked) return;
 
         let text = clip.text;
-        const imageBase64 = clip.imageBase64;
+        let imageBase64 = clip.imageBase64;
         if (clip.encrypted && clip.ivBase64) {
           try {
-            const aesKey = await deriveSharedAesKey(
-              this.keys.ecdhPrivateKeyJwk,
-              trusted.ecdhPublicKeySpki
-            );
-            if (clip.text) {
-              const dec = await decryptAesGcm(aesKey, clip.ivBase64, clip.text);
+            let encKey: CryptoKey;
+            let aadBytes: Uint8Array | undefined;
+            if (clip.keyScheme === 'ecdh-hkdf-sha256-v1' && clip.sessionSaltBase64) {
+              const hkdf = await deriveHkdfSessionKeys(
+                this.keys.ecdhPrivateKeyJwk,
+                trusted.ecdhPublicKeySpki,
+                {
+                  sessionId: clip.clipId,
+                  saltBase64: clip.sessionSaltBase64,
+                  localDeviceId: this.keys.deviceId,
+                  remoteDeviceId: envelope.senderDeviceId,
+                }
+              );
+              encKey = hkdf.encryptionKey;
+              aadBytes = new TextEncoder().encode(
+                buildClipboardAadString(clip.clipId, envelope.senderDeviceId)
+              );
+            } else {
+              encKey = await deriveSharedAesKey(
+                this.keys.ecdhPrivateKeyJwk,
+                trusted.ecdhPublicKeySpki
+              );
+            }
+
+            if (clip.contentType === 'image/png' && clip.imageBase64) {
+              const dec = await decryptAesGcm(encKey, clip.ivBase64, clip.imageBase64, { aadBytes });
+              imageBase64 = arrayBufferToBase64(dec);
+            } else if (clip.text) {
+              const dec = await decryptAesGcm(encKey, clip.ivBase64, clip.text, { aadBytes });
               text = new TextDecoder().decode(dec);
             }
           } catch {
@@ -880,6 +1083,19 @@ export class KShareTransferEngine {
         this.outgoingFileSources.set(`${transferId}:${manifests[idx].fileId}`, f);
       });
 
+      const keyScheme = selectKeyAgreementScheme(peer.protocolVersion, peer.capabilities);
+      const sessionId = crypto.randomUUID();
+      const sessionSaltBase64 = arrayBufferToBase64(crypto.getRandomValues(new Uint8Array(16)));
+
+      this.outgoingSendContexts.set(transferId, {
+        targetId,
+        keyScheme,
+        sessionId,
+        sessionSaltBase64,
+        nonceCounter: 0,
+        fileDigests: {},
+      });
+
       const session: ActiveTransferSession = {
         transferId,
         broadcastGroupId,
@@ -916,6 +1132,10 @@ export class KShareTransferEngine {
         encryptedWithSessionKey: Boolean(options?.encryptE2EE),
         initiatedByGesture: Boolean(options?.initiatedByGesture),
         expiresAt: Date.now() + 1000 * 60 * 10,
+        sessionId,
+        sessionSaltBase64,
+        keyScheme,
+        keyVersion: this.keys.keyEpoch || 1,
       };
       await this.sendEnvelope('transfer:offer', offer, targetId);
     }
@@ -1154,12 +1374,35 @@ export class KShareTransferEngine {
     this.emitTransfers();
 
     let aesKey: CryptoKey | null = null;
+    let hkdfKeys: DerivedSessionKeys | null = null;
     const peer = this.getMergedPeer(targetId);
+    const sendCtx = this.outgoingSendContexts.get(acc.transferId);
+    const chosenScheme = acc.selectedKeyScheme || sendCtx?.keyScheme || 'ecdh-raw-v1';
+
     if (session.encrypted && peer?.ecdhPublicKeySpki) {
-      aesKey = await deriveSharedAesKey(this.keys.ecdhPrivateKeyJwk, peer.ecdhPublicKeySpki);
+      if (chosenScheme === 'ecdh-hkdf-sha256-v1' && sendCtx?.sessionId && sendCtx?.sessionSaltBase64) {
+        hkdfKeys = await deriveHkdfSessionKeys(
+          this.keys.ecdhPrivateKeyJwk,
+          peer.ecdhPublicKeySpki,
+          {
+            sessionId: sendCtx.sessionId,
+            saltBase64: sendCtx.sessionSaltBase64,
+            localDeviceId: this.keys.deviceId,
+            remoteDeviceId: targetId,
+          }
+        );
+        sendCtx.hkdfKeys = hkdfKeys;
+        sendCtx.keyScheme = 'ecdh-hkdf-sha256-v1';
+      } else {
+        aesKey = await deriveSharedAesKey(this.keys.ecdhPrivateKeyJwk, peer.ecdhPublicKeySpki);
+        if (sendCtx) {
+          sendCtx.rawAesKey = aesKey;
+          sendCtx.keyScheme = 'ecdh-raw-v1';
+        }
+      }
     }
 
-    void this.streamTransferChunks(session, targetId, acc.resumeFromChunks || {}, aesKey);
+    void this.streamTransferChunks(session, targetId, acc.resumeFromChunks || {}, aesKey, hkdfKeys);
   }
 
   /**
@@ -1170,12 +1413,14 @@ export class KShareTransferEngine {
     session: ActiveTransferSession,
     targetId: string,
     resumeFromChunks: Record<string, number[]>,
-    aesKey: CryptoKey | null
+    aesKey: CryptoKey | null,
+    hkdfKeys: DerivedSessionKeys | null = null
   ): Promise<void> {
     let bytesSent = 0;
     let measureWindowStart = performance.now();
     let windowBytes = 0;
-    const fileDigests: Record<string, string> = {};
+    const sendCtx = this.outgoingSendContexts.get(session.transferId);
+    const fileDigests: Record<string, string> = sendCtx?.fileDigests || {};
 
     try {
       for (const manifest of session.files) {
@@ -1195,7 +1440,25 @@ export class KShareTransferEngine {
           const chunkSha256 = await sha256Hex(rawBytes);
           let dataBase64: string;
           let ivBase64: string | undefined;
-          if (aesKey) {
+          let nonceCounter: number | undefined;
+          let authTagBase64: string | undefined;
+
+          if (hkdfKeys) {
+            nonceCounter = sendCtx ? ++sendCtx.nonceCounter : chunkIndex + 1;
+            const aadBytes = new TextEncoder().encode(
+              buildChunkAadString(session.transferId, manifest.fileId, chunkIndex, rawBytes.byteLength)
+            );
+            const enc = await encryptAesGcm(hkdfKeys.encryptionKey, rawBytes, {
+              aadBytes,
+              nonceCounter,
+            });
+            dataBase64 = enc.ciphertextBase64;
+            ivBase64 = enc.ivBase64;
+            authTagBase64 = await computeHmacSha256Base64(
+              hkdfKeys.authKey,
+              new TextEncoder().encode(`${ivBase64}|${chunkSha256}`)
+            );
+          } else if (aesKey) {
             const enc = await encryptAesGcm(aesKey, rawBytes);
             dataBase64 = enc.ciphertextBase64;
             ivBase64 = enc.ivBase64;
@@ -1212,6 +1475,8 @@ export class KShareTransferEngine {
             byteLength: rawBytes.byteLength,
             chunkSha256,
             ivBase64,
+            nonceCounter,
+            authTagBase64,
             dataBase64,
           };
 
@@ -1237,7 +1502,7 @@ export class KShareTransferEngine {
 
           bytesSent += rawBytes.byteLength;
           windowBytes += rawBytes.byteLength;
-          session.transferredBytes = bytesSent;
+          session.transferredBytes = Math.min(session.totalBytes, bytesSent);
 
           const now = performance.now();
           const elapsedSec = (now - measureWindowStart) / 1000;
@@ -1247,7 +1512,7 @@ export class KShareTransferEngine {
               session.measuredBytesPerSec > 0
                 ? session.measuredBytesPerSec * 0.4 + instantRate * 0.6
                 : instantRate;
-            const remaining = Math.max(0, session.totalBytes - bytesSent);
+            const remaining = Math.max(0, session.totalBytes - session.transferredBytes);
             session.estimatedSecondsRemaining =
               session.measuredBytesPerSec > 0 ? remaining / session.measuredBytesPerSec : null;
             measureWindowStart = now;
@@ -1277,7 +1542,7 @@ export class KShareTransferEngine {
 
           if (alreadySentSet.has(chunkIndex)) {
             bytesSent += rawBytes.byteLength;
-            session.transferredBytes = bytesSent;
+            session.transferredBytes = Math.min(session.totalBytes, bytesSent);
             continue;
           }
 
@@ -1302,7 +1567,7 @@ export class KShareTransferEngine {
       this.emitTransfers();
       await this.sendEnvelope(
         'transfer:complete',
-        { transferId: session.transferId, fileDigests },
+        { transferId: session.transferId, fileDigests, allChunksTransmitted: true },
         targetId
       );
     } catch (err) {
@@ -1341,9 +1606,76 @@ export class KShareTransferEngine {
     let rawBytes: Uint8Array;
     if (chunk.ivBase64) {
       const peer = this.getMergedPeer(senderId);
-      if (!peer) return;
-      const aesKey = await deriveSharedAesKey(this.keys.ecdhPrivateKeyJwk, peer.ecdhPublicKeySpki);
-      rawBytes = await decryptAesGcm(aesKey, chunk.ivBase64, chunk.dataBase64);
+      const trusted = this.trustedMap.get(senderId);
+      const remoteEcdh = peer?.ecdhPublicKeySpki || trusted?.ecdhPublicKeySpki;
+      if (!remoteEcdh) return;
+
+      try {
+        if (
+          tracker.offer.keyScheme === 'ecdh-hkdf-sha256-v1' &&
+          tracker.offer.sessionId &&
+          tracker.offer.sessionSaltBase64
+        ) {
+          if (!tracker.hkdfKeys) {
+            tracker.hkdfKeys = await deriveHkdfSessionKeys(
+              this.keys.ecdhPrivateKeyJwk,
+              remoteEcdh,
+              {
+                sessionId: tracker.offer.sessionId,
+                saltBase64: tracker.offer.sessionSaltBase64,
+                localDeviceId: this.keys.deviceId,
+                remoteDeviceId: senderId,
+              }
+            );
+          }
+          if (chunk.authTagBase64) {
+            const tagOk = await verifyHmacSha256Base64(
+              tracker.hkdfKeys.authKey,
+              new TextEncoder().encode(`${chunk.ivBase64}|${chunk.chunkSha256}`),
+              chunk.authTagBase64
+            );
+            if (!tagOk) {
+              await this.sendEnvelope(
+                'transfer:ack',
+                {
+                  transferId: chunk.transferId,
+                  fileId: chunk.fileId,
+                  chunkIndex: chunk.chunkIndex,
+                  status: 'decrypt-error',
+                } satisfies TransferAckPayload,
+                senderId
+              );
+              return;
+            }
+          }
+          const aadBytes = new TextEncoder().encode(
+            buildChunkAadString(chunk.transferId, chunk.fileId, chunk.chunkIndex, chunk.byteLength)
+          );
+          rawBytes = await decryptAesGcm(
+            tracker.hkdfKeys.encryptionKey,
+            chunk.ivBase64,
+            chunk.dataBase64,
+            { aadBytes }
+          );
+        } else {
+          if (!tracker.rawAesKey) {
+            tracker.rawAesKey = await deriveSharedAesKey(this.keys.ecdhPrivateKeyJwk, remoteEcdh);
+          }
+          rawBytes = await decryptAesGcm(tracker.rawAesKey, chunk.ivBase64, chunk.dataBase64);
+        }
+      } catch {
+        await this.sendEnvelope(
+          'transfer:ack',
+          {
+            transferId: chunk.transferId,
+            fileId: chunk.fileId,
+            chunkIndex: chunk.chunkIndex,
+            status: 'decrypt-error',
+          } satisfies TransferAckPayload,
+          senderId
+        );
+        return;
+      }
     } else {
       rawBytes = base64ToUint8Array(chunk.dataBase64);
     }
@@ -1448,10 +1780,17 @@ export class KShareTransferEngine {
         totalLen += c.data.byteLength;
       }
 
+      const presentIndices = new Set(chunks.map((c) => c.chunkIndex));
+      const missingChunkIndices: number[] = [];
+      for (let i = 0; i < manifest.totalChunks; i++) {
+        if (!presentIndices.has(i)) missingChunkIndices.push(i);
+      }
+
       const fullHash = rollingSha.digestHex();
       const valid =
         hasValidExpectedDigest &&
         chunkSequenceValid &&
+        missingChunkIndices.length === 0 &&
         totalLen === manifest.size &&
         fullHash.toLowerCase() === expectedSha256.toLowerCase();
 
@@ -1465,6 +1804,8 @@ export class KShareTransferEngine {
             verifiedSha256: fullHash,
             integrityValid: false,
             bytesReceived: totalLen,
+            missingChunkIndices,
+            retryRequested: true,
           } satisfies TransferVerifiedPayload,
           tracker.senderDeviceId
         );
@@ -1737,10 +2078,55 @@ export class KShareTransferEngine {
     }
   }
 
+  async rotateIdentity(newKeys: StoredDeviceKeyPair): Promise<void> {
+    const previousFingerprint = this.keys.fingerprint;
+    const nextDescriptor: DeviceIdentityDescriptor = {
+      ...this.descriptor,
+      deviceId: newKeys.deviceId,
+      publicKeySpki: newKeys.signingPublicKeySpki,
+      ecdhPublicKeySpki: newKeys.ecdhPublicKeySpki,
+      fingerprint: newKeys.fingerprint,
+      keyEpoch: newKeys.keyEpoch || (this.descriptor.keyEpoch || 1) + 1,
+      lastSeenAt: Date.now(),
+    };
+
+    // Sign rotation notice with the previous key so trusted peers authenticate key continuity
+    const rotPayload: IdentityRotatePayload = {
+      descriptor: nextDescriptor,
+      previousFingerprint,
+      rotatedAt: Date.now(),
+    };
+    await this.sendEnvelope('identity:rotate', rotPayload).catch(() => {});
+
+    this.keys = newKeys;
+    this.descriptor = nextDescriptor;
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      await this.sendEnvelope('device:register', this.descriptor).catch(() => {});
+    }
+    this.announceBroadcastChannel();
+  }
+
+  async revokeTrustedDevice(deviceId: string, reason = 'Revoked by user'): Promise<void> {
+    const existing = this.trustedMap.get(deviceId);
+    if (!existing) return;
+    this.trustedMap.set(deviceId, { ...existing, revoked: true });
+    await this.sendEnvelope(
+      'trust:revoke',
+      {
+        deviceId: this.keys.deviceId,
+        fingerprint: this.keys.fingerprint,
+        reason,
+        revokedAt: Date.now(),
+      } satisfies TrustRevokePayload,
+      deviceId
+    ).catch(() => {});
+  }
+
   async sendClipboardToTrustedDevices(
     text: string,
     sensitiveAuthorized: boolean,
-    expiryMinutes = 30
+    expiryMinutes = 30,
+    imageBase64?: string
   ): Promise<number> {
     const allPeers = new Map<string, DeviceIdentityDescriptor>();
     for (const [id, p] of this.wsPeersMap) allPeers.set(id, p);
@@ -1757,23 +2143,72 @@ export class KShareTransferEngine {
     let sentCount = 0;
 
     for (const peer of trustedPeers) {
-      const aesKey = await deriveSharedAesKey(this.keys.ecdhPrivateKeyJwk, peer.ecdhPublicKeySpki);
-      const enc = await encryptAesGcm(aesKey, new TextEncoder().encode(text));
+      const clipId = crypto.randomUUID();
+      const keyScheme = selectKeyAgreementScheme(peer.protocolVersion, peer.capabilities);
+      const isImage = Boolean(imageBase64 && imageBase64.length > 0);
+      const contentType: ClipboardSyncPayload['contentType'] = isImage
+        ? 'image/png'
+        : /^https?:\/\//i.test(text.trim())
+          ? 'text/uri-list'
+          : 'text/plain';
 
-      await this.sendEnvelope(
-        'clipboard:sync',
-        {
-          clipId: crypto.randomUUID(),
-          contentType: /^https?:\/\//i.test(text.trim()) ? 'text/uri-list' : 'text/plain',
-          text: enc.ciphertextBase64,
-          ivBase64: enc.ivBase64,
-          encrypted: true,
-          sensitiveAuthorized,
-          expiresAt,
-          createdAt,
-        } satisfies ClipboardSyncPayload,
-        peer.deviceId
-      );
+      let encKey: CryptoKey;
+      let sessionSaltBase64: string | undefined;
+      let aadBytes: Uint8Array | undefined;
+
+      if (keyScheme === 'ecdh-hkdf-sha256-v1') {
+        sessionSaltBase64 = arrayBufferToBase64(crypto.getRandomValues(new Uint8Array(16)));
+        const hkdf = await deriveHkdfSessionKeys(this.keys.ecdhPrivateKeyJwk, peer.ecdhPublicKeySpki, {
+          sessionId: clipId,
+          saltBase64: sessionSaltBase64,
+          localDeviceId: this.keys.deviceId,
+          remoteDeviceId: peer.deviceId,
+        });
+        encKey = hkdf.encryptionKey;
+        aadBytes = new TextEncoder().encode(buildClipboardAadString(clipId, this.keys.deviceId));
+      } else {
+        encKey = await deriveSharedAesKey(this.keys.ecdhPrivateKeyJwk, peer.ecdhPublicKeySpki);
+      }
+
+      if (isImage && imageBase64) {
+        const rawImageBytes = base64ToUint8Array(imageBase64);
+        const enc = await encryptAesGcm(encKey, rawImageBytes, { aadBytes });
+        await this.sendEnvelope(
+          'clipboard:sync',
+          {
+            clipId,
+            contentType,
+            text: text.trim() || undefined,
+            imageBase64: enc.ciphertextBase64,
+            ivBase64: enc.ivBase64,
+            sessionSaltBase64,
+            keyScheme,
+            encrypted: true,
+            sensitiveAuthorized,
+            expiresAt,
+            createdAt,
+          } satisfies ClipboardSyncPayload,
+          peer.deviceId
+        );
+      } else {
+        const enc = await encryptAesGcm(encKey, new TextEncoder().encode(text), { aadBytes });
+        await this.sendEnvelope(
+          'clipboard:sync',
+          {
+            clipId,
+            contentType,
+            text: enc.ciphertextBase64,
+            ivBase64: enc.ivBase64,
+            sessionSaltBase64,
+            keyScheme,
+            encrypted: true,
+            sensitiveAuthorized,
+            expiresAt,
+            createdAt,
+          } satisfies ClipboardSyncPayload,
+          peer.deviceId
+        );
+      }
       sentCount += 1;
     }
     return sentCount;

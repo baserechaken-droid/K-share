@@ -17,28 +17,53 @@ data class LandmarkPoint(val x: Float, val y: Float, val z: Float)
 
 enum class AndroidGesturePose { NONE, OPEN_PALM, PINCH, GRAB_FIST }
 
+enum class GestureSector { LEFT, UP, RIGHT }
+
 sealed class GestureAction {
     data class GrabStarted(val pose: AndroidGesturePose, val confidence: Float) : GestureAction()
-    data class ThrowTriggered(val angleDeg: Double, val speed: Float) : GestureAction()
+    data class ThrowTriggered(
+        val angleDeg: Double,
+        val speed: Float,
+        val sector: GestureSector,
+        val displacement: Float,
+        val holdMs: Long
+    ) : GestureAction()
     object Released : GestureAction()
 }
 
+data class ResolvedGestureTarget(
+    val deviceId: String?,
+    val sector: GestureSector,
+    val usedFallback: Boolean,
+    val reason: String
+)
+
 /**
  * Local MediaPipe 21-landmark classifier & debouncer for Android CameraX pipeline.
- * Mirrors src/lib/gestureClassifier.ts logic to ensure identical UX across mobile & desktop.
+ * Mirrors src/lib/gestureClassifier.ts with 4-frame EMA velocity smoothing, minimum hold duration,
+ * net displacement rejection, and explicit directional sector + manual fallback target resolution.
  */
 class HandGestureStateMachine(
     private val minConfidence: Float = 0.72f,
     private val grabLatchFrames: Int = 4,
     private val releaseLatchFrames: Int = 3,
-    private val throwSpeedThreshold: Float = 0.45f
+    private val throwSpeedThreshold: Float = 0.45f,
+    private val minHoldMs: Long = 180L,
+    private val minThrowDisplacement: Float = 0.08f,
+    private val emaAlpha: Float = 0.4f
 ) {
     private var isGrabbing = false
     private var grabCount = 0
     private var releaseCount = 0
+    private var grabStartMs = 0L
+    private var grabStartX = 0f
+    private var grabStartY = 0f
     private var prevPalmX: Float? = null
     private var prevPalmY: Float? = null
     private var prevTimeMs: Long = 0L
+    private var emaVx = 0f
+    private var emaVy = 0f
+    private var hasVelocitySample = false
 
     fun processLandmarks(landmarks: List<LandmarkPoint>, nowMs: Long): GestureAction? {
         if (landmarks.size < 21) return null
@@ -54,20 +79,27 @@ class HandGestureStateMachine(
         val palmX = (wrist.x + landmarks[5].x + middleMcp.x + landmarks[13].x + landmarks[17].x) / 5f
         val palmY = (wrist.y + landmarks[5].y + middleMcp.y + landmarks[13].y + landmarks[17].y) / 5f
 
-        var speed = 0f
-        var angleDeg = 0.0
         val pX = prevPalmX
         val pY = prevPalmY
         if (pX != null && pY != null && nowMs > prevTimeMs) {
             val dt = maxOf(0.008f, (nowMs - prevTimeMs) / 1000f)
             val vx = (palmX - pX) / dt
             val vy = (palmY - pY) / dt
-            speed = hypot(vx, vy)
-            angleDeg = Math.toDegrees(atan2(vy.toDouble(), vx.toDouble()))
+            if (!hasVelocitySample) {
+                emaVx = vx
+                emaVy = vy
+                hasVelocitySample = true
+            } else {
+                emaVx = emaAlpha * vx + (1f - emaAlpha) * emaVx
+                emaVy = emaAlpha * vy + (1f - emaAlpha) * emaVy
+            }
         }
         prevPalmX = palmX
         prevPalmY = palmY
         prevTimeMs = nowMs
+
+        val smoothedSpeed = hypot(emaVx, emaVy)
+        val smoothedAngleDeg = Math.toDegrees(atan2(emaVy.toDouble(), emaVx.toDouble()))
 
         val pinchDist = hypot(thumbTip.x - indexTip.x, thumbTip.y - indexTip.y) / palmScale
         val avgCurl = (
@@ -95,6 +127,9 @@ class HandGestureStateMachine(
                 if (grabCount >= grabLatchFrames) {
                     isGrabbing = true
                     releaseCount = 0
+                    grabStartMs = nowMs
+                    grabStartX = palmX
+                    grabStartY = palmY
                     return GestureAction.GrabStarted(pose, conf)
                 }
             } else {
@@ -103,11 +138,23 @@ class HandGestureStateMachine(
         } else if (pose == AndroidGesturePose.OPEN_PALM) {
             releaseCount++
             if (releaseCount >= releaseLatchFrames) {
+                val holdMs = nowMs - grabStartMs
+                val displacement = hypot(palmX - grabStartX, palmY - grabStartY)
                 isGrabbing = false
                 grabCount = 0
                 releaseCount = 0
-                return if (speed >= throwSpeedThreshold) {
-                    GestureAction.ThrowTriggered(angleDeg, speed)
+                return if (
+                    smoothedSpeed >= throwSpeedThreshold &&
+                    holdMs >= minHoldMs &&
+                    displacement >= minThrowDisplacement
+                ) {
+                    GestureAction.ThrowTriggered(
+                        angleDeg = smoothedAngleDeg,
+                        speed = smoothedSpeed,
+                        sector = mapDirectionAngleToSector(smoothedAngleDeg),
+                        displacement = displacement,
+                        holdMs = holdMs
+                    )
                 } else {
                     GestureAction.Released
                 }
@@ -116,6 +163,43 @@ class HandGestureStateMachine(
             releaseCount = 0
         }
         return null
+    }
+
+    companion object {
+        fun mapDirectionAngleToSector(angleDeg: Double): GestureSector {
+            return when {
+                angleDeg < -125.0 || angleDeg > 125.0 -> GestureSector.LEFT
+                angleDeg in -125.0..-55.0 -> GestureSector.UP
+                else -> GestureSector.RIGHT
+            }
+        }
+
+        fun resolveGestureTarget(
+            angleDeg: Double,
+            sectorAssignments: Map<GestureSector, String>,
+            fallbackDeviceId: String?
+        ): ResolvedGestureTarget {
+            val sector = mapDirectionAngleToSector(angleDeg)
+            val calibrated = sectorAssignments[sector]
+            if (!calibrated.isNullOrBlank()) {
+                return ResolvedGestureTarget(
+                    deviceId = calibrated,
+                    sector = sector,
+                    usedFallback = false,
+                    reason = "Matched calibrated $sector sector"
+                )
+            }
+            return ResolvedGestureTarget(
+                deviceId = fallbackDeviceId,
+                sector = sector,
+                usedFallback = true,
+                reason = if (fallbackDeviceId != null) {
+                    "Fallback Target Lock (Manual Selection)"
+                } else {
+                    "No calibrated sector or manual target selected"
+                }
+            )
+        }
     }
 }
 

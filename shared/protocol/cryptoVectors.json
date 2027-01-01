@@ -1,0 +1,19 @@
+{
+  "description": "Cross-platform HKDF-SHA256, AES-256-GCM (AAD), and HMAC-SHA256 test vectors shared across Web Crypto, Node.js, and Android Kotlin",
+  "rawSecretHex": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+  "saltBase64": "yv66vt6tvu8AESIzRFVmdw==",
+  "sessionId": "session-vector-001",
+  "deviceIds": [
+    "ks-desk-02",
+    "ks-and-01"
+  ],
+  "infoEnc": "KSHARE-v1.1|session-vector-001|ks-and-01:ks-desk-02|enc-aes-256-gcm",
+  "infoAuth": "KSHARE-v1.1|session-vector-001|ks-and-01:ks-desk-02|auth-hmac-sha256",
+  "expectedEncKeyHex": "fcf40320bbc3f1978cccf58a12747df739f6fc005382874a37cf44290a5df7cb",
+  "expectedAuthKeyHex": "2745b4890324142c042c49dbe303e391556eb22c340f48a97695728617b641b6",
+  "ivBase64": "AAAAAaq7zN3u/wAR",
+  "aadUtf8": "tx-vec-1|file-vec-1|0|23",
+  "plaintextUtf8": "K-SHARE-VECTOR-PAYLOAD!",
+  "expectedCiphertextWithTagBase64": "Hil339voZORsFvFVcwvCaGw0zSY8uBMJxlx5FphbZSoWnVZIBi11",
+  "expectedCiphertextHmacHex": "ebb1d001fee3c5c4b76a3956ca4eb7f7425031ecbf02ae49be2a3665f4c69d8f"
+}

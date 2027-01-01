@@ -18,23 +18,36 @@ export function KShareLogo({ className = 'w-7 h-7' }: { className?: string }) {
       className={className}
       aria-hidden="true"
     >
-      <rect
-        x="2"
-        y="2"
-        width="32"
-        height="32"
-        rx="8"
-        className="fill-blue-600/15 stroke-blue-500"
-        strokeWidth="1.75"
-      />
+      <defs>
+        <radialGradient id="kshareLogoBg" cx="50%" cy="46%" r="65%">
+          <stop offset="0%" stopColor="#163A84" />
+          <stop offset="65%" stopColor="#0C1B3D" />
+          <stop offset="100%" stopColor="#070D1D" />
+        </radialGradient>
+        <linearGradient id="kshareLogoMark" x1="9" y1="10" x2="27" y2="26" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#FFFFFF" />
+          <stop offset="60%" stopColor="#67E8F9" />
+          <stop offset="100%" stopColor="#3B82F6" />
+        </linearGradient>
+      </defs>
+      <rect width="36" height="36" rx="9" fill="url(#kshareLogoBg)" />
+      <rect x="0.75" y="0.75" width="34.5" height="34.5" rx="8.25" stroke="#38BDF8" strokeOpacity="0.28" strokeWidth="1" />
+      <path d="M13 8.8C15.8 6.4 20.2 6.4 23 8.8" stroke="#67E8F9" strokeWidth="1.6" strokeLinecap="round" opacity="0.9" />
+      <path d="M13 27.2C15.8 29.6 20.2 29.6 23 27.2" stroke="#38BDF8" strokeWidth="1.6" strokeLinecap="round" opacity="0.82" />
       <path
-        d="M12 10V26M12 18L22 10M15.5 15.2L23.5 26"
-        className="stroke-blue-500 dark:stroke-blue-400"
+        d="M11.5 12V24M11.5 18L19.2 12M14.8 15.4L19.6 24"
+        stroke="url(#kshareLogoMark)"
         strokeWidth="2.4"
         strokeLinecap="round"
         strokeLinejoin="round"
       />
-      <circle cx="24" cy="10" r="2.2" className="fill-sky-400" />
+      <path
+        d="M17.4 18H25M22.2 14.8L25.4 18L22.2 21.2"
+        stroke="#38BDF8"
+        strokeWidth="2.2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
     </svg>
   );
 }

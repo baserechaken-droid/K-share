@@ -8,6 +8,7 @@
  */
 
 import {
+  buildHkdfSessionInfoString,
   canonicalJsonStringify,
   isValidDeviceIdForFingerprint,
   type DeviceIdentityDescriptor,
@@ -21,6 +22,12 @@ export interface StoredDeviceKeyPair {
   ecdhPrivateKeyJwk: JsonWebKey;
   fingerprint: string;
   createdAt: number;
+  keyEpoch?: number;
+}
+
+export interface DerivedSessionKeys {
+  encryptionKey: CryptoKey;
+  authKey: CryptoKey;
 }
 
 function getSubtle(): SubtleCrypto {
@@ -56,6 +63,15 @@ export function bufferToHex(buffer: ArrayBuffer | Uint8Array): string {
     .join('');
 }
 
+export function hexToUint8Array(hex: string): Uint8Array {
+  const clean = hex.trim();
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
 export async function sha256Hex(data: ArrayBuffer | Uint8Array | string): Promise<string> {
   const subtle = getSubtle();
   const bytes =
@@ -68,7 +84,10 @@ export async function sha256Hex(data: ArrayBuffer | Uint8Array | string): Promis
   return bufferToHex(digest);
 }
 
-export async function generateDeviceIdentityKeys(existingDeviceId?: string): Promise<StoredDeviceKeyPair> {
+export async function generateDeviceIdentityKeys(
+  existingDeviceId?: string,
+  keyEpoch = 1
+): Promise<StoredDeviceKeyPair> {
   const subtle = getSubtle();
 
   const signingPair = await subtle.generateKey(
@@ -101,7 +120,14 @@ export async function generateDeviceIdentityKeys(existingDeviceId?: string): Pro
     ecdhPrivateKeyJwk: ecdhJwk,
     fingerprint,
     createdAt: Date.now(),
+    keyEpoch,
   };
+}
+
+export async function rotateDeviceIdentityKeys(
+  previousKeys: StoredDeviceKeyPair
+): Promise<StoredDeviceKeyPair> {
+  return generateDeviceIdentityKeys(undefined, (previousKeys.keyEpoch || 1) + 1);
 }
 
 export async function signCanonicalPayload(
@@ -166,6 +192,32 @@ export async function verifyDescriptorIdentity(desc: DeviceIdentityDescriptor): 
   }
 }
 
+export async function deriveEcdhSharedSecretBytes(
+  localEcdhPrivateJwk: JsonWebKey,
+  remoteEcdhPublicSpkiBase64: string
+): Promise<Uint8Array> {
+  const subtle = getSubtle();
+  const localPrivate = await subtle.importKey(
+    'jwk',
+    localEcdhPrivateJwk,
+    { name: 'ECDH', namedCurve: 'P-256' },
+    false,
+    ['deriveBits']
+  );
+  const remotePub = await subtle.importKey(
+    'spki',
+    base64ToUint8Array(remoteEcdhPublicSpkiBase64) as BufferSource,
+    { name: 'ECDH', namedCurve: 'P-256' },
+    false,
+    []
+  );
+  const bits = await subtle.deriveBits({ name: 'ECDH', public: remotePub }, localPrivate, 256);
+  return new Uint8Array(bits);
+}
+
+/**
+ * Legacy v1.0 raw ECDH -> AES-256-GCM key derivation (retained for v1.0 backward compatibility).
+ */
 export async function deriveSharedAesKey(
   localEcdhPrivateJwk: JsonWebKey,
   remoteEcdhPublicSpkiBase64: string
@@ -195,6 +247,75 @@ export async function deriveSharedAesKey(
   );
 }
 
+/**
+ * v1.1 RFC 5869 HKDF-SHA256 derivation producing independent AES-256-GCM encryption
+ * and HMAC-SHA256 authentication subkeys bound to sessionId + peer identities.
+ */
+export async function deriveHkdfSessionKeys(
+  localEcdhPrivateJwk: JsonWebKey,
+  remoteEcdhPublicSpkiBase64: string,
+  params: {
+    sessionId: string;
+    saltBase64: string;
+    localDeviceId: string;
+    remoteDeviceId: string;
+  }
+): Promise<DerivedSessionKeys> {
+  const subtle = getSubtle();
+  const rawSecret = await deriveEcdhSharedSecretBytes(localEcdhPrivateJwk, remoteEcdhPublicSpkiBase64);
+  const hkdfBase = await subtle.importKey('raw', rawSecret as BufferSource, 'HKDF', false, [
+    'deriveKey',
+    'deriveBits',
+  ]);
+  const saltBytes = base64ToUint8Array(params.saltBase64);
+  const encInfo = new TextEncoder().encode(
+    buildHkdfSessionInfoString(params.sessionId, params.localDeviceId, params.remoteDeviceId, 'enc-aes-256-gcm')
+  );
+  const authInfo = new TextEncoder().encode(
+    buildHkdfSessionInfoString(params.sessionId, params.localDeviceId, params.remoteDeviceId, 'auth-hmac-sha256')
+  );
+
+  const [encryptionKey, authKey] = await Promise.all([
+    subtle.deriveKey(
+      { name: 'HKDF', hash: 'SHA-256', salt: saltBytes as BufferSource, info: encInfo as BufferSource },
+      hkdfBase,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt']
+    ),
+    subtle.deriveKey(
+      { name: 'HKDF', hash: 'SHA-256', salt: saltBytes as BufferSource, info: authInfo as BufferSource },
+      hkdfBase,
+      { name: 'HMAC', hash: 'SHA-256', length: 256 },
+      false,
+      ['sign', 'verify']
+    ),
+  ]);
+
+  return { encryptionKey, authKey };
+}
+
+export async function deriveHkdfRawBitsHex(
+  rawSecret: Uint8Array,
+  salt: Uint8Array,
+  infoUtf8: string,
+  byteLength = 32
+): Promise<string> {
+  const subtle = getSubtle();
+  const base = await subtle.importKey('raw', rawSecret as BufferSource, 'HKDF', false, ['deriveBits']);
+  const bits = await subtle.deriveBits(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt: salt as BufferSource,
+      info: new TextEncoder().encode(infoUtf8) as BufferSource,
+    },
+    base,
+    byteLength * 8
+  );
+  return bufferToHex(bits);
+}
+
 export async function deriveSasVerificationCode(
   localFingerprint: string,
   remoteFingerprint: string,
@@ -208,17 +329,30 @@ export async function deriveSasVerificationCode(
   return numeric.toString().padStart(6, '0');
 }
 
+export function generateUniqueSessionIv(nonceCounter?: number): Uint8Array {
+  const iv = new Uint8Array(12);
+  if (typeof nonceCounter === 'number' && Number.isFinite(nonceCounter)) {
+    const view = new DataView(iv.buffer);
+    view.setUint32(0, nonceCounter >>> 0, false);
+    iv.set(globalThis.crypto.getRandomValues(new Uint8Array(8)), 4);
+  } else {
+    globalThis.crypto.getRandomValues(iv);
+  }
+  return iv;
+}
+
 export async function encryptAesGcm(
   aesKey: CryptoKey,
-  plaintext: Uint8Array
+  plaintext: Uint8Array,
+  options?: { aadBytes?: Uint8Array; nonceCounter?: number }
 ): Promise<{ ivBase64: string; ciphertextBase64: string }> {
   const subtle = getSubtle();
-  const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
-  const encrypted = await subtle.encrypt(
-    { name: 'AES-GCM', iv: iv as BufferSource },
-    aesKey,
-    plaintext as BufferSource
-  );
+  const iv = generateUniqueSessionIv(options?.nonceCounter);
+  const alg: AesGcmParams = { name: 'AES-GCM', iv: iv as BufferSource };
+  if (options?.aadBytes) {
+    alg.additionalData = options.aadBytes as BufferSource;
+  }
+  const encrypted = await subtle.encrypt(alg, aesKey, plaintext as BufferSource);
   return {
     ivBase64: arrayBufferToBase64(iv),
     ciphertextBase64: arrayBufferToBase64(encrypted),
@@ -228,17 +362,41 @@ export async function encryptAesGcm(
 export async function decryptAesGcm(
   aesKey: CryptoKey,
   ivBase64: string,
-  ciphertextBase64: string
+  ciphertextBase64: string,
+  options?: { aadBytes?: Uint8Array }
 ): Promise<Uint8Array> {
   const subtle = getSubtle();
   const iv = base64ToUint8Array(ivBase64);
   const ciphertext = base64ToUint8Array(ciphertextBase64);
-  const decrypted = await subtle.decrypt(
-    { name: 'AES-GCM', iv: iv as BufferSource },
-    aesKey,
-    ciphertext as BufferSource
-  );
+  const alg: AesGcmParams = { name: 'AES-GCM', iv: iv as BufferSource };
+  if (options?.aadBytes) {
+    alg.additionalData = options.aadBytes as BufferSource;
+  }
+  const decrypted = await subtle.decrypt(alg, aesKey, ciphertext as BufferSource);
   return new Uint8Array(decrypted);
+}
+
+export async function computeHmacSha256Base64(
+  authKey: CryptoKey,
+  data: Uint8Array
+): Promise<string> {
+  const subtle = getSubtle();
+  const sig = await subtle.sign('HMAC', authKey, data as BufferSource);
+  return arrayBufferToBase64(sig);
+}
+
+export async function verifyHmacSha256Base64(
+  authKey: CryptoKey,
+  data: Uint8Array,
+  tagBase64: string
+): Promise<boolean> {
+  try {
+    const subtle = getSubtle();
+    const tag = base64ToUint8Array(tagBase64);
+    return await subtle.verify('HMAC', authKey, tag as BufferSource, data as BufferSource);
+  } catch {
+    return false;
+  }
 }
 
 export interface SensitiveClipboardCheck {

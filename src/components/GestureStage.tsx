@@ -1,7 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Camera, CameraOff, Hand, Send, ShieldCheck } from 'lucide-react';
+import { ArrowLeft, ArrowRight, ArrowUp, Camera, CameraOff, Hand, Send, ShieldCheck } from 'lucide-react';
 import type { DeviceIdentityDescriptor } from '../../shared/protocol/kshareProtocol.ts';
-import type { GestureFrameResult } from '../lib/gestureClassifier.ts';
+import {
+  resolveGestureTarget,
+  type GestureFrameResult,
+  type TargetCalibrationMap,
+  type TargetSector,
+} from '../lib/gestureClassifier.ts';
 import { MediaPipeGestureRunner } from '../lib/mediaPipeGesture.ts';
 import { formatBytes, PlatformIcon } from './Formatters.tsx';
 
@@ -31,7 +36,11 @@ export const GestureStage: React.FC<GestureStageProps> = ({
   const [hasHand, setHasHand] = useState(false);
   const [isGrabbing, setIsGrabbing] = useState(false);
   const [frameInfo, setFrameInfo] = useState<GestureFrameResult | null>(null);
-  const [lastGestureNotice, setLastGestureNotice] = useState<string>('Show open palm, then pinch or make a fist to grab selected files.');
+  const [calibrationMap, setCalibrationMap] = useState<TargetCalibrationMap>({});
+  const [activeSector, setActiveSector] = useState<TargetSector | null>(null);
+  const [lastGestureNotice, setLastGestureNotice] = useState<string>(
+    'Show open palm, then pinch or make a fist to grab selected files.'
+  );
   const [throwAnimationActive, setThrowAnimationActive] = useState(false);
 
   // Keep latest props in refs for requestAnimationFrame callback
@@ -41,6 +50,8 @@ export const GestureStage: React.FC<GestureStageProps> = ({
   peersRef.current = peers;
   const selectedTargetIdsRef = useRef(selectedTargetIds);
   selectedTargetIdsRef.current = selectedTargetIds;
+  const calibrationMapRef = useRef(calibrationMap);
+  calibrationMapRef.current = calibrationMap;
   const onTriggerSendRef = useRef(onTriggerSend);
   onTriggerSendRef.current = onTriggerSend;
 
@@ -54,12 +65,28 @@ export const GestureStage: React.FC<GestureStageProps> = ({
     };
   }, []);
 
+  const assignSector = (deviceId: string, sector: TargetSector) => {
+    setCalibrationMap((prev) => {
+      const next = { ...prev };
+      if (next[deviceId] === sector) {
+        delete next[deviceId];
+      } else {
+        for (const [k, v] of Object.entries(next)) {
+          if (v === sector) delete next[k];
+        }
+        next[deviceId] = sector;
+      }
+      return next;
+    });
+  };
+
   const toggleCamera = async () => {
     if (cameraActive) {
       runnerRef.current?.stop();
       setCameraActive(false);
       setHasHand(false);
       setIsGrabbing(false);
+      setActiveSector(null);
       return;
     }
 
@@ -80,29 +107,37 @@ export const GestureStage: React.FC<GestureStageProps> = ({
         setFrameInfo(frame);
 
         if (event?.type === 'grab-started') {
+          setActiveSector(null);
           setLastGestureNotice(
             selectedFilesRef.current.length > 0
-              ? `Attached ${selectedFilesRef.current.length} item(s) to hand. Move towards target and open palm to release.`
+              ? `Attached ${selectedFilesRef.current.length} item(s) to hand. Swipe toward a calibrated zone or open palm to send.`
               : 'Grab detected! Select files first to attach them.'
           );
         } else if (event?.type === 'throw-triggered' || event?.type === 'released') {
           const files = selectedFilesRef.current;
-          const targets = selectedTargetIdsRef.current;
           const allPeers = peersRef.current;
-          const resolvedTargets =
-            targets.length > 0
-              ? targets
-              : allPeers.length > 0
-                ? [allPeers[0].deviceId]
-                : [];
+          const resolved = resolveGestureTarget(
+            event,
+            selectedTargetIdsRef.current,
+            allPeers.map((p) => p.deviceId),
+            calibrationMapRef.current
+          );
+          setActiveSector(resolved.matchedSector);
 
-          if (files.length > 0 && resolvedTargets.length > 0) {
+          if (files.length > 0 && resolved.targetIds.length > 0) {
             setThrowAnimationActive(true);
+            const targetSummary =
+              resolved.mode === 'calibrated-sector' && resolved.matchedSector
+                ? `Calibrated ${resolved.matchedSector.toUpperCase()} sector`
+                : 'Fallback Target Lock (Manual Selection)';
             setLastGestureNotice(
-              `Gesture transfer initiated (${event.type === 'throw-triggered' ? 'throw motion' : 'open-palm release'}) to ${resolvedTargets.length} device(s).`
+              `Dispatched via ${event.type === 'throw-triggered' ? 'directional throw' : 'open-palm release'} · ${targetSummary}`
             );
-            onTriggerSendRef.current(resolvedTargets, true);
-            window.setTimeout(() => setThrowAnimationActive(false), 750);
+            onTriggerSendRef.current(resolved.targetIds, true);
+            window.setTimeout(() => {
+              setThrowAnimationActive(false);
+              setActiveSector(null);
+            }, 850);
           } else if (files.length === 0) {
             setLastGestureNotice('Release detected, but no files are queued.');
           } else {
@@ -118,6 +153,7 @@ export const GestureStage: React.FC<GestureStageProps> = ({
   };
 
   const totalSize = selectedFiles.reduce((sum, f) => sum + f.size, 0);
+  const hasCalibration = Object.keys(calibrationMap).length > 0;
 
   return (
     <div className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#12151C] p-6">
@@ -169,6 +205,39 @@ export const GestureStage: React.FC<GestureStageProps> = ({
             className={`absolute inset-0 w-full h-full object-cover pointer-events-none ${cameraActive ? 'block' : 'hidden'}`}
           />
 
+          {/* Directional Calibration Sector HUD */}
+          {cameraActive && hasCalibration && (
+            <div className="pointer-events-none absolute inset-x-3 top-3 flex items-center justify-between gap-2 text-[11px] font-mono">
+              <span
+                className={`px-2 py-1 rounded border ${
+                  activeSector === 'left'
+                    ? 'bg-blue-600/90 border-sky-300 text-white'
+                    : 'bg-black/60 border-neutral-700 text-neutral-300'
+                }`}
+              >
+                L: {peers.find((p) => calibrationMap[p.deviceId] === 'left')?.deviceName || 'Unassigned'}
+              </span>
+              <span
+                className={`px-2 py-1 rounded border ${
+                  activeSector === 'up'
+                    ? 'bg-blue-600/90 border-sky-300 text-white'
+                    : 'bg-black/60 border-neutral-700 text-neutral-300'
+                }`}
+              >
+                UP: {peers.find((p) => calibrationMap[p.deviceId] === 'up')?.deviceName || 'Unassigned'}
+              </span>
+              <span
+                className={`px-2 py-1 rounded border ${
+                  activeSector === 'right'
+                    ? 'bg-blue-600/90 border-sky-300 text-white'
+                    : 'bg-black/60 border-neutral-700 text-neutral-300'
+                }`}
+              >
+                R: {peers.find((p) => calibrationMap[p.deviceId] === 'right')?.deviceName || 'Unassigned'}
+              </span>
+            </div>
+          )}
+
           {/* Attached Virtual File Card following hand palm cursor */}
           {cameraActive && isGrabbing && selectedFiles.length > 0 && frameInfo && (
             <div
@@ -204,7 +273,7 @@ export const GestureStage: React.FC<GestureStageProps> = ({
                 Gesture Camera Standby
               </div>
               <p className="text-xs text-neutral-400 mt-1.5 leading-relaxed">
-                Enable local camera tracking to grab files with a fist or pinch gesture and throw towards a connected device. Traditional tap & drag-and-drop remain active below.
+                Enable local camera tracking to grab files with a fist or pinch gesture and release toward a calibrated Left/Up/Right zone or locked target.
               </p>
               {cameraError && (
                 <p className="mt-3 text-xs text-red-400 bg-red-950/50 border border-red-900/60 rounded-lg p-2.5">
@@ -233,40 +302,75 @@ export const GestureStage: React.FC<GestureStageProps> = ({
         {/* Target Device Calibration & Accessible Fallback */}
         <div className="lg:col-span-5 flex flex-col justify-between gap-4">
           <div className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-[#0D1016] p-4 space-y-3">
-            <div className="text-xs font-semibold text-neutral-700 dark:text-neutral-300">
-              Target Device Calibrated Vector
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-neutral-700 dark:text-neutral-300">
+                {hasCalibration ? 'Calibrated Screen Zones' : 'Fallback Target Lock (Manual Selection)'}
+              </div>
+              <span className="text-[11px] font-mono text-neutral-500">
+                {hasCalibration ? '2D Sector Map' : 'Explicit Lock'}
+              </span>
             </div>
             <p className="text-xs text-neutral-500 dark:text-neutral-400 leading-relaxed">
               {lastGestureNotice}
             </p>
+            <p className="text-[11px] text-neutral-500">
+              Camera angle maps only to calibrated L/U/R zones (never 3D physical location). Without calibration, throws route strictly to the locked target below.
+            </p>
 
-            <div className="space-y-2 pt-2">
+            <div className="space-y-2 pt-1">
               {peers.length === 0 ? (
                 <div className="text-xs text-neutral-500 py-3">
-                  Connect a peer device to calibrate spatial gesture targets.
+                  Connect a peer device to lock a target or calibrate L/U/R throw sectors.
                 </div>
               ) : (
                 peers.map((p) => {
                   const selected = selectedTargetIds.includes(p.deviceId);
+                  const sector = calibrationMap[p.deviceId];
                   return (
-                    <button
+                    <div
                       key={p.deviceId}
-                      type="button"
-                      onClick={() => onSelectSingleTarget(p.deviceId)}
-                      className={`w-full flex items-center justify-between p-3 rounded-lg border text-left transition-colors cursor-pointer ${
+                      className={`w-full flex items-center justify-between gap-2 p-2.5 rounded-lg border transition-colors ${
                         selected
                           ? 'border-blue-500 bg-blue-600/10 text-neutral-900 dark:text-white'
                           : 'border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#141820] text-neutral-700 dark:text-neutral-300'
                       }`}
                     >
-                      <div className="flex items-center gap-2.5 min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => onSelectSingleTarget(p.deviceId)}
+                        className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
+                      >
                         <PlatformIcon platform={p.platform} className="w-4 h-4 shrink-0" />
-                        <span className="text-xs font-medium truncate">{p.deviceName}</span>
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium truncate">{p.deviceName}</div>
+                          <div className="text-[11px] font-mono text-neutral-500">
+                            {selected ? 'Locked Target' : 'Tap to Lock'}
+                          </div>
+                        </div>
+                      </button>
+
+                      <div className="flex items-center gap-1 shrink-0" title="Calibrate directional throw sector">
+                        {(['left', 'up', 'right'] as const).map((sec) => {
+                          const Icon = sec === 'left' ? ArrowLeft : sec === 'up' ? ArrowUp : ArrowRight;
+                          const active = sector === sec;
+                          return (
+                            <button
+                              key={sec}
+                              type="button"
+                              aria-label={`Assign ${p.deviceName} to ${sec} sector`}
+                              onClick={() => assignSector(p.deviceId, sec)}
+                              className={`p-1.5 rounded border text-[10px] cursor-pointer ${
+                                active
+                                  ? 'bg-blue-600 border-blue-500 text-white'
+                                  : 'border-neutral-300 dark:border-neutral-700 text-neutral-500 hover:text-neutral-200'
+                              }`}
+                            >
+                              <Icon className="w-3 h-3" />
+                            </button>
+                          );
+                        })}
                       </div>
-                      <span className="text-[11px] font-mono text-neutral-500 shrink-0">
-                        {selected ? 'Active Target' : 'Select'}
-                      </span>
-                    </button>
+                    </div>
                   );
                 })
               )}
@@ -291,3 +395,4 @@ export const GestureStage: React.FC<GestureStageProps> = ({
     </div>
   );
 };
+

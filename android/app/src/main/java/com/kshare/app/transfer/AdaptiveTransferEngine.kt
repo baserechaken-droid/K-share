@@ -6,21 +6,33 @@ import android.os.Build
 import android.os.Environment
 import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
+import com.kshare.app.clipboard.ClipboardSyncCoordinator
+import com.kshare.app.data.ClipboardHistoryEntity
+import com.kshare.app.data.KShareDatabase
+import com.kshare.app.data.RestoredTransferRecord
+import com.kshare.app.data.TransferFileEntity
+import com.kshare.app.data.TransferManifestEntity
+import com.kshare.app.data.TransferRecoveryCodec
 import com.kshare.app.discovery.DiscoveredEndpoint
 import com.kshare.app.protocol.AcceptanceMode
+import com.kshare.app.protocol.ClipboardSyncPayload
+import com.kshare.app.protocol.CoordinatorWelcomePayload
 import com.kshare.app.protocol.DeviceDepartedPayload
 import com.kshare.app.protocol.DeviceIdentityDescriptor
 import com.kshare.app.protocol.DeviceListPayload
 import com.kshare.app.protocol.DevicePlatform
 import com.kshare.app.protocol.FileEntryManifest
+import com.kshare.app.protocol.IdentityRotatePayload
 import com.kshare.app.protocol.KShareJson
 import com.kshare.app.protocol.KShareProtocolConstants
+import com.kshare.app.protocol.KeyAgreementScheme
 import com.kshare.app.protocol.PairChallengePayload
 import com.kshare.app.protocol.PairConfirmPayload
 import com.kshare.app.protocol.PairRequestPayload
 import com.kshare.app.protocol.ProtocolCanonicalizer
 import com.kshare.app.protocol.ProtocolEnvelope
 import com.kshare.app.protocol.ReplayProtectionWindow
+import com.kshare.app.protocol.TcpEndpointInfo
 import com.kshare.app.protocol.TransferAcceptPayload
 import com.kshare.app.protocol.TransferAckPayload
 import com.kshare.app.protocol.TransferChunkPayload
@@ -28,10 +40,13 @@ import com.kshare.app.protocol.TransferCompletePayload
 import com.kshare.app.protocol.TransferOfferPayload
 import com.kshare.app.protocol.TransferRejectPayload
 import com.kshare.app.protocol.TransferResumeRequestPayload
+import com.kshare.app.protocol.TransferResumeResponsePayload
 import com.kshare.app.protocol.TransferVerifiedPayload
 import com.kshare.app.protocol.TransportType
+import com.kshare.app.protocol.TrustRevokePayload
 import com.kshare.app.protocol.VisibilityMode
 import com.kshare.app.security.CryptoIdentityManager
+import com.kshare.app.security.HkdfSha256
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -57,9 +72,11 @@ import java.io.RandomAccessFile
 import java.net.ServerSocket
 import java.net.Socket
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.SecretKey
 
@@ -113,23 +130,33 @@ data class SelectedUploadItem(
 )
 
 /**
- * Full-featured Android Transfer & Protocol Coordinator:
- * - Signed ProtocolEnvelope dispatch over WebSocket coordinator OR offline Local TCP ([uint32][json])
- * - ECDH P-256 + AES-256-GCM chunk encryption/decryption interoperable with Web & Desktop
- * - Untrusted incoming offer gating (requires explicit consent unless trusted + autoAccept)
- * - Folder tree traversal via SAF DocumentFile preserving directory hierarchy
- * - Resume tracking + strict SHA-256 verification before promoting files into Downloads/K-SHARE
+ * Full-featured Android Transfer & Protocol Coordinator (v1.1.0):
+ * - Signed ProtocolEnvelope dispatch over WebSocket coordinator OR offline Local TCP ([uint32BE][json])
+ * - Pinned ECDSA coordinator verification from `coordinator:welcome`
+ * - HKDF-SHA256 E2EE deriving independent AES-256-GCM + HMAC-SHA256 keys (ecdh-raw-v1 fallback)
+ * - Persistent Room DB transfer manifests & missing-chunk-only recovery after restart
+ * - Strict 6-step `transfer:verified` completion acknowledgement across ALL files (1 retry on failure)
+ * - `identity:rotate` and `trust:revoke` lifecycle management
+ * - Native E2EE ClipboardSyncCoordinator (text/link/image/png + sensitivity blocking + TTL history)
  */
 class AdaptiveTransferEngine(private val context: Context) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val crypto = CryptoIdentityManager(context)
+    val crypto = CryptoIdentityManager(context)
+    private val db = KShareDatabase.getInstance(context)
+    private val recoveryDao = db.transferRecoveryDao()
+    val clipboard = ClipboardSyncCoordinator(context, crypto, db.clipboardHistoryDao())
+
     private val replayWindow = ReplayProtectionWindow()
     private val seqCounter = AtomicLong(System.currentTimeMillis() * 100)
+    private val nonceCounter = AtomicInteger(1)
     private val httpClient = OkHttpClient()
 
     private val _peers = MutableStateFlow<Map<String, DeviceIdentityDescriptor>>(emptyMap())
     val peers: StateFlow<Map<String, DeviceIdentityDescriptor>> = _peers
+
+    private val _trustedDevices = MutableStateFlow<List<AndroidTrustedDevice>>(emptyList())
+    val trustedDevices: StateFlow<List<AndroidTrustedDevice>> = _trustedDevices
 
     private val _pendingOffer = MutableStateFlow<PendingIncomingOffer?>(null)
     val pendingOffer: StateFlow<PendingIncomingOffer?> = _pendingOffer
@@ -140,8 +167,13 @@ class AdaptiveTransferEngine(private val context: Context) {
     private val _transfers = MutableStateFlow<Map<String, AndroidTransferProgress>>(emptyMap())
     val transfers: StateFlow<Map<String, AndroidTransferProgress>> = _transfers
 
+    private val _interruptedTransfers = MutableStateFlow<List<RestoredTransferRecord>>(emptyList())
+    val interruptedTransfers: StateFlow<List<RestoredTransferRecord>> = _interruptedTransfers
+
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage
+
+    val clipboardHistory: StateFlow<List<ClipboardHistoryEntity>> = clipboard.history
 
     private val trustedMap = ConcurrentHashMap<String, AndroidTrustedDevice>()
     private val pendingNonces = ConcurrentHashMap<String, String>()
@@ -149,8 +181,17 @@ class AdaptiveTransferEngine(private val context: Context) {
     private val incomingTrackers = ConcurrentHashMap<String, IncomingFileState>()
     private val outgoingSources = ConcurrentHashMap<String, Pair<SelectedUploadItem, FileEntryManifest>>()
     private val outgoingOffers = ConcurrentHashMap<String, TransferOfferPayload>()
+    private val outgoingVerifiedFiles = ConcurrentHashMap<String, MutableMap<String, Boolean>>()
+    private val outgoingRetryCounts = ConcurrentHashMap<String, Int>()
+    private val outgoingTargets = ConcurrentHashMap<String, String>()
+    private val outgoingSessionKeys = ConcurrentHashMap<String, SessionKeyBundle>()
     private val ackWaiters = ConcurrentHashMap<String, CompletableDeferred<TransferAckPayload>>()
     private val tcpSockets = ConcurrentHashMap<String, Socket>()
+
+    private var pinnedCoordinatorSpki: String? = null
+    private var pinnedCoordinatorFingerprint: String? = null
+    private var localTcpPort: Int = 0
+    private var localLanIp: String? = null
 
     private var webSocket: WebSocket? = null
     private var localTcpServer: ServerSocket? = null
@@ -158,10 +199,19 @@ class AdaptiveTransferEngine(private val context: Context) {
     private var currentRoomId: String = "kshare-local-mesh"
     private var currentDeviceName: String = "${Build.MANUFACTURER} ${Build.MODEL}"
 
+    private data class SessionKeyBundle(
+        val keyScheme: KeyAgreementScheme,
+        val encKey: SecretKey,
+        val authKey: ByteArray?,
+        val sessionId: String,
+        val saltBase64: String?
+    )
+
     private data class IncomingFileState(
         val transferId: String,
         val fileId: String,
         val senderDeviceId: String,
+        val name: String,
         val relativePath: String,
         val partFile: File,
         val expectedSize: Long,
@@ -169,23 +219,52 @@ class AdaptiveTransferEngine(private val context: Context) {
         val chunkSize: Int,
         val totalChunks: Int,
         val encrypted: Boolean,
-        val aesKey: SecretKey?,
-        val receivedChunks: MutableSet<Int> = mutableSetOf()
+        val keyBundle: SessionKeyBundle?,
+        val receivedChunks: MutableSet<Int> = mutableSetOf(),
+        val chunkHashes: MutableMap<Int, String> = mutableMapOf()
     )
 
     init {
         loadTrustedDevices()
+        scope.launch {
+            clipboard.refreshHistory()
+            val restored = TransferRecoveryCodec.restoreInterruptedTransfers(recoveryDao)
+            _interruptedTransfers.value = restored
+            for (rec in restored) {
+                val receivedBytes = rec.files.sumOf { f ->
+                    val verifiedCount = rec.verifiedChunksByFile[f.fileId]?.size ?: 0
+                    minOf(f.expectedSize, verifiedCount.toLong() * f.chunkSize.toLong())
+                }
+                updateProgress(
+                    transferId = rec.manifest.transferId,
+                    peerName = rec.manifest.peerName,
+                    direction = rec.manifest.direction,
+                    bytesTransferred = receivedBytes,
+                    totalBytes = rec.manifest.totalBytes,
+                    state = if (rec.valid) "interrupted" else "failed"
+                )
+            }
+        }
+    }
+
+    fun setLocalLanIp(ip: String?) {
+        localLanIp = ip
     }
 
     fun getLocalDescriptor(): DeviceIdentityDescriptor {
         val signPub = crypto.ensureSigningKeyPair()
         val ecdhPub = crypto.ensureEcdhKeyPair()
         val fp = crypto.getFingerprintHex()
+        val tcpEp = if (!localLanIp.isNullOrBlank() && localTcpPort > 0) {
+            TcpEndpointInfo(localLanIp!!, localTcpPort)
+        } else null
         return DeviceIdentityDescriptor(
             deviceId = crypto.getDeviceId(),
             deviceName = currentDeviceName,
             platform = DevicePlatform.android,
             osVersion = "Android ${Build.VERSION.RELEASE}",
+            protocolVersion = KShareProtocolConstants.PROTOCOL_VERSION,
+            minProtocolVersion = KShareProtocolConstants.MIN_SUPPORTED_VERSION,
             publicKeySpki = signPub,
             ecdhPublicKeySpki = ecdhPub,
             fingerprint = fp,
@@ -194,21 +273,43 @@ class AdaptiveTransferEngine(private val context: Context) {
                 "folder-transfer",
                 "chunk-resume",
                 "e2ee-aes-gcm",
+                "hkdf-sha256",
                 "local-tcp",
+                "udp-lan-discovery",
                 "wifi-p2p-direct",
+                "clipboard-sync",
                 "gesture-mediapipe"
             ),
-            transports = listOf(TransportType.`local-wifi-tcp`, TransportType.`wifi-p2p-direct`, TransportType.`websocket-relay`),
+            transports = listOf(
+                TransportType.`local-wifi-tcp`,
+                TransportType.`wifi-p2p-direct`,
+                TransportType.`websocket-relay`
+            ),
             visibility = VisibilityMode.everyone,
             roomId = currentRoomId,
-            lastSeenAt = System.currentTimeMillis()
+            lastSeenAt = System.currentTimeMillis(),
+            keyEpoch = crypto.getKeyEpoch(),
+            tcpEndpoint = tcpEp
         )
+    }
+
+    fun registerDiscoveredPeer(descriptor: DeviceIdentityDescriptor) {
+        if (descriptor.deviceId == crypto.getDeviceId()) return
+        if (!crypto.verifyDescriptorIdentity(descriptor)) return
+        val existing = _peers.value[descriptor.deviceId]
+        val merged = if (existing != null) {
+            descriptor.copy(tcpEndpoint = descriptor.tcpEndpoint ?: existing.tcpEndpoint)
+        } else {
+            descriptor
+        }
+        _peers.value = _peers.value + (descriptor.deviceId to merged)
     }
 
     fun startLocalTcpServer(): Int {
         localTcpServer?.takeIf { !it.isClosed }?.let { return it.localPort }
         val server = ServerSocket(0)
         localTcpServer = server
+        localTcpPort = server.localPort
         scope.launch {
             while (!server.isClosed) {
                 val sock = runCatching { server.accept() }.getOrNull() ?: break
@@ -221,12 +322,13 @@ class AdaptiveTransferEngine(private val context: Context) {
     fun connectCoordinator(wsUrl: String, roomId: String = currentRoomId, deviceName: String = currentDeviceName) {
         currentRoomId = roomId
         currentDeviceName = deviceName
+        pinnedCoordinatorSpki = null
+        pinnedCoordinatorFingerprint = null
         webSocket?.close(1000, "Reconnect")
         val req = Request.Builder().url(wsUrl).build()
         webSocket = httpClient.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
-                val desc = getLocalDescriptor()
-                sendEnvelope("device:register", desc, null)
+                sendEnvelope("device:register", getLocalDescriptor(), null)
                 _statusMessage.value = "Connected to coordinator in room $currentRoomId"
             }
 
@@ -262,6 +364,7 @@ class AdaptiveTransferEngine(private val context: Context) {
             runCatching {
                 val sock = Socket(host, port)
                 tcpSockets[endpoint.id] = sock
+                endpoint.descriptor?.let { registerDiscoveredPeer(it) }
                 handleTcpClientLoop(sock)
                 sendEnvelope("device:register", getLocalDescriptor(), endpoint.id)
                 _statusMessage.value = "Connected via Local TCP to ${endpoint.name}"
@@ -325,11 +428,41 @@ class AdaptiveTransferEngine(private val context: Context) {
         )
     }
 
+    private fun deriveKeyBundle(
+        scheme: KeyAgreementScheme,
+        remoteEcdhSpki: String,
+        remoteDeviceId: String,
+        sessionId: String,
+        saltBase64: String?
+    ): SessionKeyBundle {
+        return if (scheme == KeyAgreementScheme.`ecdh-hkdf-sha256-v1` && !saltBase64.isNullOrBlank()) {
+            val rawSecret = crypto.deriveEcdhSharedSecretBytes(remoteEcdhSpki)
+            val salt = Base64.getDecoder().decode(saltBase64)
+            val (encKey, authKey) = crypto.deriveHkdfSessionKeys(
+                rawSecret,
+                salt,
+                sessionId,
+                crypto.getDeviceId(),
+                remoteDeviceId
+            )
+            SessionKeyBundle(scheme, encKey, authKey, sessionId, saltBase64)
+        } else {
+            val encKey = crypto.deriveSharedAesKey(remoteEcdhSpki)
+            SessionKeyBundle(KeyAgreementScheme.`ecdh-raw-v1`, encKey, null, sessionId, null)
+        }
+    }
+
     fun sendItems(targetDeviceId: String, items: List<SelectedUploadItem>, encryptE2EE: Boolean = true, byGesture: Boolean = false) {
         if (items.isEmpty()) return
         scope.launch {
             val transferId = UUID.randomUUID().toString()
+            val sessionId = UUID.randomUUID().toString()
+            val saltB64 = Base64.getEncoder().encodeToString(ByteArray(16).also { SecureRandom().nextBytes(it) })
             val chunkSize = KShareProtocolConstants.DEFAULT_CHUNK_SIZE_BYTES
+            val peer = _peers.value[targetDeviceId]
+            val keyScheme = ProtocolCanonicalizer.selectKeyAgreementScheme(peer?.protocolVersion, peer?.capabilities)
+            val now = System.currentTimeMillis()
+
             val manifests = items.map { item ->
                 val fileId = UUID.randomUUID().toString()
                 val manifest = FileEntryManifest(
@@ -341,12 +474,13 @@ class AdaptiveTransferEngine(private val context: Context) {
                     sha256 = "streaming",
                     chunkSize = chunkSize,
                     totalChunks = maxOf(1, ((item.size + chunkSize - 1) / chunkSize).toInt()),
-                    lastModified = System.currentTimeMillis()
+                    lastModified = now
                 )
                 outgoingSources["$transferId:$fileId"] = item to manifest
                 manifest
             }
             val totalBytes = manifests.sumOf { it.size }
+            val tcpEp = if (!localLanIp.isNullOrBlank() && localTcpPort > 0) TcpEndpointInfo(localLanIp!!, localTcpPort) else null
             val offer = TransferOfferPayload(
                 transferId = transferId,
                 senderName = currentDeviceName,
@@ -356,12 +490,154 @@ class AdaptiveTransferEngine(private val context: Context) {
                 isFolderBundle = manifests.any { it.relativePath.contains("/") },
                 encryptedWithSessionKey = encryptE2EE,
                 initiatedByGesture = byGesture,
-                expiresAt = System.currentTimeMillis() + 600_000L
+                expiresAt = now + 600_000L,
+                sessionId = sessionId,
+                sessionSaltBase64 = saltB64,
+                keyScheme = keyScheme,
+                keyVersion = crypto.getKeyEpoch(),
+                senderTcpEndpoint = tcpEp
             )
             outgoingOffers[transferId] = offer
-            val peerName = _peers.value[targetDeviceId]?.deviceName ?: targetDeviceId
+            outgoingTargets[transferId] = targetDeviceId
+            outgoingVerifiedFiles[transferId] = ConcurrentHashMap()
+            outgoingRetryCounts[transferId] = 0
+
+            val peerName = peer?.deviceName ?: targetDeviceId
+            recoveryDao.upsertManifest(
+                TransferManifestEntity(
+                    transferId = transferId,
+                    direction = "send",
+                    peerDeviceId = targetDeviceId,
+                    peerName = peerName,
+                    senderFingerprint = crypto.getFingerprintHex(),
+                    encrypted = encryptE2EE,
+                    keyScheme = keyScheme.name,
+                    sessionId = sessionId,
+                    sessionSaltBase64 = saltB64,
+                    totalBytes = totalBytes,
+                    state = "awaiting-acceptance",
+                    createdAt = now,
+                    updatedAt = now
+                )
+            )
+            for (m in manifests) {
+                recoveryDao.upsertFile(
+                    TransferFileEntity(
+                        transferId = transferId,
+                        fileId = m.fileId,
+                        name = m.name,
+                        relativePath = m.relativePath,
+                        expectedSize = m.size,
+                        expectedSha256 = m.sha256,
+                        mimeType = m.mimeType,
+                        chunkSize = m.chunkSize,
+                        totalChunks = m.totalChunks,
+                        receivedChunksJson = "[]",
+                        chunkHashesJson = "{}",
+                        partFilePath = "",
+                        state = "pending",
+                        updatedAt = now
+                    )
+                )
+            }
+
             updateProgress(transferId, peerName, "send", 0L, totalBytes, "awaiting-acceptance")
             sendEnvelope("transfer:offer", offer, targetDeviceId)
+        }
+    }
+
+    fun resumeInterruptedTransfer(transferId: String) {
+        scope.launch {
+            val rec = _interruptedTransfers.value.firstOrNull { it.manifest.transferId == transferId } ?: return@launch
+            if (!rec.valid) {
+                _statusMessage.value = "Cannot resume corrupted metadata: ${rec.rejectionReason}"
+                return@launch
+            }
+            if (rec.manifest.direction == "receive") {
+                for (f in rec.files) {
+                    val missing = rec.missingChunksByFile[f.fileId] ?: emptyList()
+                    val verified = rec.verifiedChunksByFile[f.fileId] ?: emptySet()
+                    if (missing.isEmpty()) continue
+                    sendEnvelope(
+                        "transfer:resume-request",
+                        TransferResumeRequestPayload(
+                            transferId = transferId,
+                            fileId = f.fileId,
+                            receivedChunkIndices = verified.sorted()
+                        ),
+                        rec.manifest.peerDeviceId
+                    )
+                }
+                _statusMessage.value = "Requested missing chunks for interrupted transfer"
+            }
+        }
+    }
+
+    fun sendClipboardItem(
+        targetDeviceId: String,
+        contentType: String,
+        text: String?,
+        imageBase64: String? = null,
+        allowSensitive: Boolean = false
+    ) {
+        scope.launch {
+            val trusted = trustedMap[targetDeviceId]?.takeIf { !it.revoked }
+            if (trusted == null) {
+                _statusMessage.value = "Clipboard sync requires a trusted paired device"
+                return@launch
+            }
+            val peer = _peers.value[targetDeviceId]
+            val scheme = ProtocolCanonicalizer.selectKeyAgreementScheme(peer?.protocolVersion, peer?.capabilities)
+            val result = clipboard.buildOutgoingPayload(
+                senderDeviceId = crypto.getDeviceId(),
+                targetDeviceId = targetDeviceId,
+                remoteEcdhSpki = trusted.ecdhPublicKeySpki,
+                contentType = contentType,
+                text = text,
+                imageBase64 = imageBase64,
+                keyScheme = scheme,
+                allowSensitive = allowSensitive
+            )
+            result.onSuccess { payload ->
+                sendEnvelope("clipboard:sync", payload, targetDeviceId)
+                _statusMessage.value = "Clipboard sent securely to ${trusted.deviceName}"
+            }.onFailure { err ->
+                _statusMessage.value = err.message ?: "Clipboard send failed"
+            }
+        }
+    }
+
+    fun rotateIdentity() {
+        scope.launch {
+            val previousFp = crypto.rotateIdentityKeys()
+            val newDesc = getLocalDescriptor()
+            val payload = IdentityRotatePayload(
+                descriptor = newDesc,
+                previousFingerprint = previousFp,
+                rotatedAt = System.currentTimeMillis()
+            )
+            sendEnvelope("identity:rotate", payload, null)
+            _statusMessage.value = "Identity rotated (epoch ${newDesc.keyEpoch ?: 1})"
+        }
+    }
+
+    fun revokeTrustedDevice(deviceId: String, reason: String = "Revoked by user") {
+        scope.launch {
+            val existing = trustedMap[deviceId] ?: return@launch
+            val revoked = existing.copy(revoked = true, autoAccept = false)
+            trustedMap[deviceId] = revoked
+            saveTrustedDevices()
+            sendEnvelope(
+                "trust:revoke",
+                TrustRevokePayload(
+                    deviceId = crypto.getDeviceId(),
+                    fingerprint = crypto.getFingerprintHex(),
+                    reason = reason,
+                    revokedAt = System.currentTimeMillis()
+                ),
+                deviceId
+            )
+            _statusMessage.value = "Revoked trust for ${existing.deviceName}"
         }
     }
 
@@ -414,25 +690,50 @@ class AdaptiveTransferEngine(private val context: Context) {
                 return@launch
             }
             val peer = _peers.value[req.senderDeviceId]
-            val trusted = trustedMap[req.senderDeviceId]
+            val trusted = trustedMap[req.senderDeviceId]?.takeIf { !it.revoked }
             val ecdhSpki = trusted?.ecdhPublicKeySpki ?: peer?.ecdhPublicKeySpki ?: ""
-            val aesKey = if (req.offer.encryptedWithSessionKey) {
+            val negotiatedScheme = req.offer.keyScheme
+                ?: ProtocolCanonicalizer.selectKeyAgreementScheme(peer?.protocolVersion, peer?.capabilities)
+            val sessionId = req.offer.sessionId ?: transferId
+
+            val keyBundle = if (req.offer.encryptedWithSessionKey) {
                 if (ecdhSpki.isBlank()) {
                     sendEnvelope("transfer:reject", TransferRejectPayload(transferId, "Missing ECDH key"), req.senderDeviceId)
                     return@launch
                 }
-                crypto.deriveSharedAesKey(ecdhSpki)
+                deriveKeyBundle(negotiatedScheme, ecdhSpki, req.senderDeviceId, sessionId, req.offer.sessionSaltBase64)
             } else null
 
             val resumeMap = mutableMapOf<String, List<Int>>()
             val tempDir = File(context.cacheDir, "kshare_parts/$transferId").apply { mkdirs() }
+            val now = System.currentTimeMillis()
+
+            recoveryDao.upsertManifest(
+                TransferManifestEntity(
+                    transferId = transferId,
+                    direction = "receive",
+                    peerDeviceId = req.senderDeviceId,
+                    peerName = req.senderName,
+                    senderFingerprint = req.offer.senderFingerprint,
+                    encrypted = req.offer.encryptedWithSessionKey,
+                    keyScheme = negotiatedScheme.name,
+                    sessionId = sessionId,
+                    sessionSaltBase64 = req.offer.sessionSaltBase64,
+                    totalBytes = req.offer.totalBytes,
+                    state = "transferring",
+                    createdAt = now,
+                    updatedAt = now
+                )
+            )
+
             for (f in req.offer.files) {
                 val safeRel = ProtocolCanonicalizer.sanitizeRelativePath(f.relativePath.ifBlank { f.name })
                 val partFile = File(tempDir, "${f.fileId}.kshare.part")
-                incomingTrackers["$transferId:${f.fileId}"] = IncomingFileState(
+                val state = IncomingFileState(
                     transferId = transferId,
                     fileId = f.fileId,
                     senderDeviceId = req.senderDeviceId,
+                    name = f.name,
                     relativePath = safeRel,
                     partFile = partFile,
                     expectedSize = f.size,
@@ -440,7 +741,26 @@ class AdaptiveTransferEngine(private val context: Context) {
                     chunkSize = f.chunkSize,
                     totalChunks = f.totalChunks,
                     encrypted = req.offer.encryptedWithSessionKey,
-                    aesKey = aesKey
+                    keyBundle = keyBundle
+                )
+                incomingTrackers["$transferId:${f.fileId}"] = state
+                recoveryDao.upsertFile(
+                    TransferFileEntity(
+                        transferId = transferId,
+                        fileId = f.fileId,
+                        name = f.name,
+                        relativePath = safeRel,
+                        expectedSize = f.size,
+                        expectedSha256 = f.sha256,
+                        mimeType = f.mimeType,
+                        chunkSize = f.chunkSize,
+                        totalChunks = f.totalChunks,
+                        receivedChunksJson = "[]",
+                        chunkHashesJson = "{}",
+                        partFilePath = partFile.absolutePath,
+                        state = "transferring",
+                        updatedAt = now
+                    )
                 )
             }
 
@@ -452,7 +772,8 @@ class AdaptiveTransferEngine(private val context: Context) {
                     accepted = true,
                     conflictPolicy = "rename",
                     preferredTransport = if (tcpSockets.containsKey(req.senderDeviceId)) TransportType.`local-wifi-tcp` else TransportType.`websocket-relay`,
-                    resumeFromChunks = resumeMap
+                    resumeFromChunks = resumeMap,
+                    selectedKeyScheme = negotiatedScheme
                 ),
                 req.senderDeviceId
             )
@@ -469,7 +790,25 @@ class AdaptiveTransferEngine(private val context: Context) {
         }
 
         val isServerMsg = env.senderDeviceId == "kshare-relay-coordinator" || env.senderDeviceId == "kshare-lan-coordinator"
-        if (!isServerMsg) {
+        if (isServerMsg) {
+            if (env.type == "coordinator:welcome") {
+                val welcome = runCatching { KShareJson.decodeFromJsonElement<CoordinatorWelcomePayload>(env.payload) }.getOrNull() ?: return
+                val actualFp = MessageDigest.getInstance("SHA-256")
+                    .digest(Base64.getDecoder().decode(welcome.publicKeySpki))
+                    .joinToString("") { "%02x".format(it) }
+                if (!actualFp.equals(welcome.fingerprint, ignoreCase = true)) return
+                val sig = env.signature ?: return
+                if (!crypto.verifyPayload(welcome.publicKeySpki, ProtocolCanonicalizer.buildCanonicalSigningBytes(env), sig)) return
+                pinnedCoordinatorSpki = welcome.publicKeySpki
+                pinnedCoordinatorFingerprint = actualFp
+                return
+            }
+            val pinned = pinnedCoordinatorSpki
+            if (pinned != null) {
+                val sig = env.signature ?: return
+                if (!crypto.verifyPayload(pinned, ProtocolCanonicalizer.buildCanonicalSigningBytes(env), sig)) return
+            }
+        } else {
             val (ok, _) = replayWindow.validate(env.senderDeviceId, env.seq, env.timestamp)
             if (!ok) return
 
@@ -478,6 +817,13 @@ class AdaptiveTransferEngine(private val context: Context) {
                     val desc = KShareJson.decodeFromJsonElement<DeviceIdentityDescriptor>(env.payload)
                     if (desc.deviceId != env.senderDeviceId || !crypto.verifyDescriptorIdentity(desc)) return
                     desc.publicKeySpki
+                }
+                "identity:rotate" -> {
+                    val rot = KShareJson.decodeFromJsonElement<IdentityRotatePayload>(env.payload)
+                    if (!crypto.verifyDescriptorIdentity(rot.descriptor)) return
+                    val knownFp = trustedMap[env.senderDeviceId]?.fingerprint ?: _peers.value[env.senderDeviceId]?.fingerprint
+                    if (knownFp != null && !knownFp.equals(rot.previousFingerprint, ignoreCase = true)) return
+                    rot.descriptor.publicKeySpki
                 }
                 "pair:request" -> {
                     val req = KShareJson.decodeFromJsonElement<PairRequestPayload>(env.payload)
@@ -503,7 +849,7 @@ class AdaptiveTransferEngine(private val context: Context) {
         when (env.type) {
             "device:register" -> {
                 val desc = KShareJson.decodeFromJsonElement<DeviceIdentityDescriptor>(env.payload)
-                _peers.value = _peers.value + (desc.deviceId to desc)
+                registerDiscoveredPeer(desc)
                 sendEnvelope("device:list", DeviceListPayload(listOf(getLocalDescriptor())), desc.deviceId)
             }
             "device:list" -> {
@@ -514,6 +860,26 @@ class AdaptiveTransferEngine(private val context: Context) {
             "device:departed" -> {
                 val left = KShareJson.decodeFromJsonElement<DeviceDepartedPayload>(env.payload)
                 _peers.value = _peers.value - left.deviceId
+            }
+            "identity:rotate" -> {
+                val rot = KShareJson.decodeFromJsonElement<IdentityRotatePayload>(env.payload)
+                _peers.value = _peers.value + (rot.descriptor.deviceId to rot.descriptor)
+                trustedMap[env.senderDeviceId]?.let { existing ->
+                    trustedMap[env.senderDeviceId] = existing.copy(
+                        deviceId = rot.descriptor.deviceId,
+                        deviceName = rot.descriptor.deviceName,
+                        fingerprint = rot.descriptor.fingerprint,
+                        publicKeySpki = rot.descriptor.publicKeySpki,
+                        ecdhPublicKeySpki = rot.descriptor.ecdhPublicKeySpki
+                    )
+                    saveTrustedDevices()
+                }
+            }
+            "trust:revoke" -> {
+                trustedMap[env.senderDeviceId]?.let { existing ->
+                    trustedMap[env.senderDeviceId] = existing.copy(revoked = true, autoAccept = false)
+                    saveTrustedDevices()
+                }
             }
             "pair:request" -> {
                 val req = KShareJson.decodeFromJsonElement<PairRequestPayload>(env.payload)
@@ -543,9 +909,26 @@ class AdaptiveTransferEngine(private val context: Context) {
                         fingerprint = peer.fingerprint,
                         publicKeySpki = peer.publicKeySpki,
                         ecdhPublicKeySpki = peer.ecdhPublicKeySpki,
-                        autoAccept = false
+                        autoAccept = false,
+                        revoked = false
                     )
                     saveTrustedDevices()
+                }
+            }
+            "clipboard:sync" -> {
+                val trusted = trustedMap[env.senderDeviceId]?.takeIf { !it.revoked } ?: return
+                val payload = KShareJson.decodeFromJsonElement<ClipboardSyncPayload>(env.payload)
+                val res = clipboard.handleIncomingPayload(
+                    senderDeviceId = env.senderDeviceId,
+                    senderName = trusted.deviceName,
+                    localDeviceId = crypto.getDeviceId(),
+                    remoteEcdhSpki = trusted.ecdhPublicKeySpki,
+                    payload = payload
+                )
+                res.onSuccess {
+                    _statusMessage.value = "Received clipboard item from ${trusted.deviceName}"
+                }.onFailure { err ->
+                    _statusMessage.value = "Clipboard blocked: ${err.message}"
                 }
             }
             "transfer:offer" -> {
@@ -578,9 +961,27 @@ class AdaptiveTransferEngine(private val context: Context) {
                 val ack = KShareJson.decodeFromJsonElement<TransferAckPayload>(env.payload)
                 ackWaiters.remove("${ack.transferId}:${ack.fileId}:${ack.chunkIndex}")?.complete(ack)
             }
+            "transfer:resume-request" -> {
+                val req = KShareJson.decodeFromJsonElement<TransferResumeRequestPayload>(env.payload)
+                val pair = outgoingSources["${req.transferId}:${req.fileId}"]
+                if (pair != null) {
+                    val manifest = pair.second
+                    val received = req.receivedChunkIndices.toSet()
+                    val missing = (0 until manifest.totalChunks).filterNot { it in received }
+                    sendEnvelope(
+                        "transfer:resume-response",
+                        TransferResumeResponsePayload(req.transferId, req.fileId, missing, canResume = true),
+                        env.senderDeviceId
+                    )
+                }
+            }
             "transfer:complete" -> {
                 val complete = KShareJson.decodeFromJsonElement<TransferCompletePayload>(env.payload)
                 handleTransferComplete(env.senderDeviceId, complete)
+            }
+            "transfer:verified" -> {
+                val ver = KShareJson.decodeFromJsonElement<TransferVerifiedPayload>(env.payload)
+                handleOutgoingVerifiedAck(env.senderDeviceId, ver)
             }
         }
     }
@@ -588,25 +989,32 @@ class AdaptiveTransferEngine(private val context: Context) {
     private suspend fun streamAcceptedOffer(targetId: String, accept: TransferAcceptPayload) {
         val offer = outgoingOffers[accept.transferId] ?: return
         val peer = _peers.value[targetId]
-        val ecdhSpki = trustedMap[targetId]?.ecdhPublicKeySpki ?: peer?.ecdhPublicKeySpki ?: ""
-        val aesKey = if (offer.encryptedWithSessionKey && ecdhSpki.isNotBlank()) {
-            crypto.deriveSharedAesKey(ecdhSpki)
+        val ecdhSpki = trustedMap[targetId]?.takeIf { !it.revoked }?.ecdhPublicKeySpki ?: peer?.ecdhPublicKeySpki ?: ""
+        val selectedScheme = accept.selectedKeyScheme ?: offer.keyScheme ?: KeyAgreementScheme.`ecdh-raw-v1`
+        val keyBundle = if (offer.encryptedWithSessionKey && ecdhSpki.isNotBlank()) {
+            deriveKeyBundle(selectedScheme, ecdhSpki, targetId, offer.sessionId ?: offer.transferId, offer.sessionSaltBase64)
         } else null
+        if (keyBundle != null) {
+            outgoingSessionKeys[accept.transferId] = keyBundle
+        }
 
         val digests = mutableMapOf<String, String>()
         var totalSent = 0L
+        recoveryDao.updateManifestState(accept.transferId, "transferring")
 
         for (manifest in offer.files) {
             val pair = outgoingSources["${offer.transferId}:${manifest.fileId}"] ?: continue
             val item = pair.first
             val skip = accept.resumeFromChunks?.get(manifest.fileId)?.toSet() ?: emptySet()
             val shaRes = streamUriInChunks(
+                transferId = offer.transferId,
+                fileId = manifest.fileId,
                 uri = item.uri,
                 totalBytes = manifest.size,
                 alreadyVerifiedChunks = skip,
                 chunkSize = manifest.chunkSize,
-                aesKey = aesKey
-            ) { idx, b64, ivB64, chunkSha, plainLen, offset, progress ->
+                keyBundle = keyBundle
+            ) { idx, b64, ivB64, counter, authTagB64, chunkSha, plainLen, offset, _ ->
                 val waiter = CompletableDeferred<TransferAckPayload>()
                 ackWaiters["${offer.transferId}:${manifest.fileId}:$idx"] = waiter
                 sendEnvelope(
@@ -620,6 +1028,8 @@ class AdaptiveTransferEngine(private val context: Context) {
                         byteLength = plainLen,
                         dataBase64 = b64,
                         ivBase64 = ivB64,
+                        nonceCounter = counter,
+                        authTagBase64 = authTagB64,
                         chunkSha256 = chunkSha
                     ),
                     targetId
@@ -636,8 +1046,56 @@ class AdaptiveTransferEngine(private val context: Context) {
             shaRes.onSuccess { digest -> digests[manifest.fileId] = digest }
         }
 
-        sendEnvelope("transfer:complete", TransferCompletePayload(offer.transferId, digests), targetId)
-        updateProgress(offer.transferId, peer?.deviceName ?: targetId, "send", offer.totalBytes, offer.totalBytes, "completed")
+        // Strict 6-step handshake: DO NOT mark "completed" yet; await transfer:verified for ALL files.
+        recoveryDao.updateManifestState(accept.transferId, "verifying")
+        updateProgress(offer.transferId, peer?.deviceName ?: targetId, "send", offer.totalBytes, offer.totalBytes, "verifying")
+        sendEnvelope(
+            "transfer:complete",
+            TransferCompletePayload(offer.transferId, digests, allChunksTransmitted = true),
+            targetId
+        )
+    }
+
+    private suspend fun handleOutgoingVerifiedAck(senderId: String, ver: TransferVerifiedPayload) {
+        val offer = outgoingOffers[ver.transferId] ?: return
+        val peerName = _peers.value[senderId]?.deviceName ?: senderId
+        val statusMap = outgoingVerifiedFiles.getOrPut(ver.transferId) { ConcurrentHashMap() }
+        statusMap[ver.fileId] = ver.integrityValid
+
+        if (!ver.integrityValid) {
+            val retries = outgoingRetryCounts.getOrDefault(ver.transferId, 0)
+            if (retries < 1) {
+                outgoingRetryCounts[ver.transferId] = retries + 1
+                _statusMessage.value = "Integrity verification failed for ${ver.fileId}, retrying once..."
+                val retryAccept = TransferAcceptPayload(
+                    transferId = ver.transferId,
+                    accepted = true,
+                    conflictPolicy = "replace",
+                    preferredTransport = if (tcpSockets.containsKey(senderId)) TransportType.`local-wifi-tcp` else TransportType.`websocket-relay`,
+                    selectedKeyScheme = outgoingSessionKeys[ver.transferId]?.keyScheme ?: offer.keyScheme
+                )
+                streamAcceptedOffer(senderId, retryAccept)
+            } else {
+                recoveryDao.updateManifestState(ver.transferId, "failed")
+                updateProgress(ver.transferId, peerName, "send", 0L, offer.totalBytes, "failed")
+            }
+            return
+        }
+
+        val allVerified = offer.files.all { statusMap[it.fileId] == true }
+        if (allVerified) {
+            recoveryDao.updateManifestState(ver.transferId, "completed")
+            updateProgress(
+                transferId = ver.transferId,
+                peerName = peerName,
+                direction = "send",
+                bytesTransferred = offer.totalBytes,
+                totalBytes = offer.totalBytes,
+                state = "completed",
+                verifiedSha256 = ver.verifiedSha256
+            )
+            _statusMessage.value = "Transfer verified & completed by $peerName"
+        }
     }
 
     private fun handleIncomingChunk(senderId: String, chunk: TransferChunkPayload) {
@@ -646,9 +1104,19 @@ class AdaptiveTransferEngine(private val context: Context) {
 
         val plainBytes = runCatching {
             if (state.encrypted) {
-                val key = requireNotNull(state.aesKey)
+                val bundle = requireNotNull(state.keyBundle)
                 val iv = requireNotNull(chunk.ivBase64)
-                crypto.decryptAesGcm(key, iv, chunk.dataBase64)
+                if (bundle.authKey != null && !chunk.authTagBase64.isNullOrBlank()) {
+                    val tagInput = "$iv|${chunk.chunkSha256}".toByteArray(Charsets.UTF_8)
+                    check(HkdfSha256.verifyAuthTagBase64(bundle.authKey, tagInput, chunk.authTagBase64)) {
+                        "HMAC-SHA256 tag verification failed"
+                    }
+                }
+                val aad = if (bundle.keyScheme == KeyAgreementScheme.`ecdh-hkdf-sha256-v1`) {
+                    ProtocolCanonicalizer.buildChunkAadString(chunk.transferId, chunk.fileId, chunk.chunkIndex, chunk.byteLength)
+                        .toByteArray(Charsets.UTF_8)
+                } else null
+                crypto.decryptAesGcm(bundle.encKey, iv, chunk.dataBase64, aad = aad)
             } else {
                 Base64.getDecoder().decode(chunk.dataBase64)
             }
@@ -667,11 +1135,19 @@ class AdaptiveTransferEngine(private val context: Context) {
         }
 
         state.receivedChunks.add(chunk.chunkIndex)
+        state.chunkHashes[chunk.chunkIndex] = chunk.chunkSha256.lowercase()
         val cur = _transfers.value[chunk.transferId]
         if (cur != null) {
             updateProgress(chunk.transferId, cur.peerName, "receive", cur.bytesTransferred + plainBytes.size, cur.totalBytes, "transferring")
         }
         scope.launch {
+            recoveryDao.updateFileProgress(
+                transferId = chunk.transferId,
+                fileId = chunk.fileId,
+                receivedChunksJson = TransferRecoveryCodec.encodeChunkSet(state.receivedChunks),
+                chunkHashesJson = TransferRecoveryCodec.encodeChunkHashes(state.chunkHashes),
+                state = "transferring"
+            )
             sendEnvelope("transfer:ack", TransferAckPayload(chunk.transferId, chunk.fileId, chunk.chunkIndex, "ok"), senderId)
         }
     }
@@ -680,15 +1156,29 @@ class AdaptiveTransferEngine(private val context: Context) {
         val digests = complete.fileDigests ?: emptyMap()
         val exportRoot = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "K-SHARE").apply { mkdirs() }
 
+        var allValid = true
         for ((key, state) in incomingTrackers.entries) {
             if (!key.startsWith("${complete.transferId}:") || state.senderDeviceId != senderId) continue
             val expectedSha = (digests[state.fileId] ?: state.expectedSha256).lowercase()
             val hasValidDigest = Regex("^[a-f0-9]{64}$").matches(expectedSha)
-            val allChunksReceived = state.receivedChunks.size == state.totalChunks
+            val missingChunks = (0 until state.totalChunks).filterNot { it in state.receivedChunks }
 
-            if (!hasValidDigest || !allChunksReceived || !state.partFile.exists()) {
+            if (!hasValidDigest || missingChunks.isNotEmpty() || !state.partFile.exists()) {
+                allValid = false
                 scope.launch {
-                    sendEnvelope("transfer:verified", TransferVerifiedPayload(complete.transferId, state.fileId, "", false, state.partFile.length()), senderId)
+                    sendEnvelope(
+                        "transfer:verified",
+                        TransferVerifiedPayload(
+                            transferId = complete.transferId,
+                            fileId = state.fileId,
+                            verifiedSha256 = "",
+                            integrityValid = false,
+                            bytesReceived = if (state.partFile.exists()) state.partFile.length() else 0L,
+                            missingChunkIndices = missingChunks,
+                            retryRequested = true
+                        ),
+                        senderId
+                    )
                 }
                 continue
             }
@@ -713,14 +1203,39 @@ class AdaptiveTransferEngine(private val context: Context) {
                     state.partFile.delete()
                 }
                 incomingTrackers.remove(key)
+                scope.launch {
+                    recoveryDao.updateFileProgress(
+                        state.transferId,
+                        state.fileId,
+                        TransferRecoveryCodec.encodeChunkSet(state.receivedChunks),
+                        TransferRecoveryCodec.encodeChunkHashes(state.chunkHashes),
+                        "completed"
+                    )
+                }
                 updateProgress(complete.transferId, _peers.value[senderId]?.deviceName ?: senderId, "receive", state.expectedSize, state.expectedSize, "completed", actualSha)
             } else {
+                allValid = false
                 updateProgress(complete.transferId, _peers.value[senderId]?.deviceName ?: senderId, "receive", state.partFile.length(), state.expectedSize, "failed")
             }
 
             scope.launch {
-                sendEnvelope("transfer:verified", TransferVerifiedPayload(complete.transferId, state.fileId, actualSha, valid, state.partFile.length()), senderId)
+                sendEnvelope(
+                    "transfer:verified",
+                    TransferVerifiedPayload(
+                        transferId = complete.transferId,
+                        fileId = state.fileId,
+                        verifiedSha256 = actualSha,
+                        integrityValid = valid,
+                        bytesReceived = state.partFile.length(),
+                        retryRequested = !valid
+                    ),
+                    senderId
+                )
             }
+        }
+
+        scope.launch {
+            recoveryDao.updateManifestState(complete.transferId, if (allValid) "completed" else "failed")
         }
     }
 
@@ -755,13 +1270,25 @@ class AdaptiveTransferEngine(private val context: Context) {
         webSocket?.send(encoded)
     }
 
-    suspend fun streamUriInChunks(
+    private suspend fun streamUriInChunks(
+        transferId: String,
+        fileId: String,
         uri: Uri,
         totalBytes: Long,
         alreadyVerifiedChunks: Set<Int> = emptySet(),
         chunkSize: Int = KShareProtocolConstants.DEFAULT_CHUNK_SIZE_BYTES,
-        aesKey: SecretKey? = null,
-        onChunkReady: suspend (chunkIndex: Int, dataBase64: String, ivBase64: String?, chunkSha256: String, plainLen: Int, byteOffset: Long, progress: ChunkStreamProgress) -> Boolean
+        keyBundle: SessionKeyBundle? = null,
+        onChunkReady: suspend (
+            chunkIndex: Int,
+            dataBase64: String,
+            ivBase64: String?,
+            nonceCounter: Int?,
+            authTagBase64: String?,
+            chunkSha256: String,
+            plainLen: Int,
+            byteOffset: Long,
+            progress: ChunkStreamProgress
+        ) -> Boolean
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val fullDigest = MessageDigest.getInstance("SHA-256")
@@ -790,11 +1317,28 @@ class AdaptiveTransferEngine(private val context: Context) {
                         .digest(slice)
                         .joinToString("") { "%02x".format(it) }
 
-                    val (ivB64, b64) = if (aesKey != null) {
-                        val enc = crypto.encryptAesGcm(aesKey, slice)
-                        enc.first to enc.second
+                    var ivB64: String? = null
+                    var counter: Int? = null
+                    var authTagB64: String? = null
+                    val b64: String
+
+                    if (keyBundle != null) {
+                        val cnt = nonceCounter.getAndIncrement()
+                        counter = cnt
+                        val iv = crypto.generateUniqueSessionIv(cnt)
+                        val aad = if (keyBundle.keyScheme == KeyAgreementScheme.`ecdh-hkdf-sha256-v1`) {
+                            ProtocolCanonicalizer.buildChunkAadString(transferId, fileId, chunkIdx, slice.size)
+                                .toByteArray(Charsets.UTF_8)
+                        } else null
+                        val enc = crypto.encryptAesGcm(keyBundle.encKey, slice, iv = iv, aad = aad)
+                        ivB64 = enc.first
+                        b64 = enc.second
+                        if (keyBundle.authKey != null) {
+                            val tagInput = "$ivB64|$chunkHash".toByteArray(Charsets.UTF_8)
+                            authTagB64 = HkdfSha256.computeAuthTagBase64(keyBundle.authKey, tagInput)
+                        }
                     } else {
-                        null to Base64.getEncoder().encodeToString(slice)
+                        b64 = Base64.getEncoder().encodeToString(slice)
                     }
 
                     bytesSent += read
@@ -806,7 +1350,7 @@ class AdaptiveTransferEngine(private val context: Context) {
                         chunkIndex = chunkIdx,
                         totalChunks = totalChunks
                     )
-                    val accepted = onChunkReady(chunkIdx, b64, ivB64, chunkHash, slice.size, offset, progress)
+                    val accepted = onChunkReady(chunkIdx, b64, ivB64, counter, authTagB64, chunkHash, slice.size, offset, progress)
                     check(accepted) { "Chunk $chunkIdx rejected or interrupted" }
                     offset += read
                     chunkIdx++
@@ -856,12 +1400,15 @@ class AdaptiveTransferEngine(private val context: Context) {
             val list = KShareJson.decodeFromString<List<AndroidTrustedDevice>>(raw)
             trustedMap.clear()
             list.forEach { trustedMap[it.deviceId] = it }
+            _trustedDevices.value = trustedMap.values.toList()
         }
     }
 
     private fun saveTrustedDevices() {
+        val list = trustedMap.values.toList()
+        _trustedDevices.value = list
         val prefs = context.getSharedPreferences("kshare_trusted", Context.MODE_PRIVATE)
-        prefs.edit().putString("devices_json", KShareJson.encodeToString(trustedMap.values.toList())).apply()
+        prefs.edit().putString("devices_json", KShareJson.encodeToString(list)).apply()
     }
 
     fun dispose() {

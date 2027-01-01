@@ -1,6 +1,38 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
-  <rect width="512" height="512" rx="112" fill="#0B0D11"/>
-  <rect x="28" y="28" width="456" height="456" rx="92" fill="#121722" stroke="#2563EB" stroke-width="14"/>
-  <path d="M172 136V376M172 256L318 136M224 214L340 376" stroke="#3B82F6" stroke-width="34" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="348" cy="140" r="28" fill="#38BDF8"/>
+  <defs>
+    <radialGradient id="kbg" cx="50%" cy="48%" r="62%">
+      <stop offset="0%" stop-color="#133273"/>
+      <stop offset="55%" stop-color="#0B1838"/>
+      <stop offset="100%" stop-color="#060B18"/>
+    </radialGradient>
+    <linearGradient id="kcyan" x1="140" y1="150" x2="380" y2="360" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="55%" stop-color="#67E8F9"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+    <linearGradient id="karrow" x1="230" y1="256" x2="368" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <filter id="kglow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="8" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#kbg)"/>
+  <g filter="url(#kglow)">
+    <!-- Upper wireless arcs -->
+    <path d="M196 156C228 124 284 124 316 156" stroke="url(#kcyan)" stroke-width="14" stroke-linecap="round" fill="none"/>
+    <path d="M218 178C238 158 274 158 294 178" stroke="#67E8F9" stroke-width="12" stroke-linecap="round" fill="none" opacity="0.88"/>
+    <!-- Lower wireless arcs -->
+    <path d="M196 356C228 388 284 388 316 356" stroke="url(#kcyan)" stroke-width="14" stroke-linecap="round" fill="none"/>
+    <path d="M218 334C238 354 274 354 294 334" stroke="#3B82F6" stroke-width="12" stroke-linecap="round" fill="none" opacity="0.88"/>
+    <!-- Stylized geometric K -->
+    <path d="M180 184V328M180 256L284 184M224 226L288 328" stroke="url(#kcyan)" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+    <!-- Rightward wireless send arrow -->
+    <path d="M254 256H352M312 214L356 256L312 298" stroke="url(#karrow)" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
 </svg>

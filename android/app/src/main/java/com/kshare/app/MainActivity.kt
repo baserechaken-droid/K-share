@@ -21,6 +21,8 @@ import androidx.core.content.ContextCompat
 import com.kshare.app.discovery.DiscoveredEndpoint
 import com.kshare.app.discovery.NearbyDiscoveryCoordinator
 import com.kshare.app.gesture.GestureAction
+import com.kshare.app.gesture.GestureSector
+import com.kshare.app.gesture.HandGestureStateMachine
 import com.kshare.app.gesture.KShareCameraGestureAnalyzer
 import com.kshare.app.transfer.AdaptiveTransferEngine
 import com.kshare.app.transfer.SelectedUploadItem
@@ -30,8 +32,9 @@ import java.util.concurrent.Executors
 
 /**
  * Entry Activity orchestrating Android file/folder pickers, OS Share Sheet Intents,
- * runtime permissions (BLE, Wi-Fi Direct, Camera, Notifications), NSD/TCP discovery,
- * CameraX + MediaPipe gesture recognition, and encrypted chunk transfers.
+ * runtime permissions (BLE, Wi-Fi Direct, Camera, Notifications), UDP/NSD/TCP discovery,
+ * CameraX + MediaPipe gesture recognition with L/U/R calibration & manual fallback,
+ * Room recovery resume, key rotation/revocation, and foreground-gated E2EE clipboard sync.
  */
 class MainActivity : ComponentActivity() {
     private lateinit var discoveryCoordinator: NearbyDiscoveryCoordinator
@@ -44,6 +47,7 @@ class MainActivity : ComponentActivity() {
     private val gestureCameraActiveState = mutableStateOf(false)
     private val gestureStatusState = mutableStateOf("Idle")
     private val selectedPeerIdState = mutableStateOf<String?>(null)
+    private val sectorTargetsState = mutableStateOf<Map<GestureSector, String>>(emptyMap())
 
     private val permissionsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -77,12 +81,21 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        discoveryCoordinator = NearbyDiscoveryCoordinator(this)
         transferEngine = AdaptiveTransferEngine(this)
+        discoveryCoordinator = NearbyDiscoveryCoordinator(this, transferEngine.crypto)
 
         val localTcpPort = transferEngine.startLocalTcpServer()
+        transferEngine.setLocalLanIp(discoveryCoordinator.getLocalIpv4Address())
         val localDesc = transferEngine.getLocalDescriptor()
+
         discoveryCoordinator.registerLocalNsdService(localDesc.deviceName, localTcpPort)
+        discoveryCoordinator.startUdpLanDiscovery(
+            localDescriptorProvider = { transferEngine.getLocalDescriptor() },
+            localTcpPort = localTcpPort,
+            onVerifiedDescriptor = { verifiedDesc ->
+                transferEngine.registerDiscoveredPeer(verifiedDesc)
+            }
+        )
         permissionsLauncher.launch(discoveryCoordinator.requiredRuntimePermissions().toTypedArray())
 
         handleIncomingShareIntent(intent)
@@ -90,29 +103,38 @@ class MainActivity : ComponentActivity() {
         setContent {
             val endpointsMap by discoveryCoordinator.endpoints.collectAsState()
             val protocolPeersMap by transferEngine.peers.collectAsState()
+            val trustedDevices by transferEngine.trustedDevices.collectAsState()
             val pendingOffer by transferEngine.pendingOffer.collectAsState()
             val pendingPairing by transferEngine.pendingPairing.collectAsState()
             val transfersMap by transferEngine.transfers.collectAsState()
+            val interruptedTransfers by transferEngine.interruptedTransfers.collectAsState()
+            val clipboardHistory by transferEngine.clipboardHistory.collectAsState()
             val statusMsg by transferEngine.statusMessage.collectAsState()
             val queuedItems by queuedItemsState
             val gestureActive by gestureCameraActiveState
             val gestureStatus by gestureStatusState
             val selectedPeerId by selectedPeerIdState
+            val sectorTargets by sectorTargetsState
 
             KShareMainScreen(
                 deviceName = localDesc.deviceName,
-                fingerprint = localDesc.fingerprint,
+                fingerprint = transferEngine.crypto.getFingerprintHex(),
+                keyEpoch = transferEngine.crypto.getKeyEpoch(),
                 endpoints = endpointsMap.values.toList(),
                 peers = protocolPeersMap.values.toList(),
+                trustedDevices = trustedDevices,
                 queuedItems = queuedItems,
                 sharedText = sharedTextState.value,
                 transfers = transfersMap.values.toList(),
+                interruptedTransfers = interruptedTransfers,
+                clipboardHistory = clipboardHistory,
                 pendingOffer = pendingOffer,
                 pendingPairing = pendingPairing,
                 gestureActive = gestureActive,
                 gestureStatus = gestureStatus,
                 statusMessage = statusMsg,
                 selectedPeerId = selectedPeerId,
+                sectorTargets = sectorTargets,
                 onPickFiles = { pickMultipleFilesLauncher.launch(arrayOf("*/*")) },
                 onPickFolder = { pickFolderLauncher.launch(null) },
                 onClearQueue = { queuedItemsState.value = emptyList() },
@@ -129,17 +151,36 @@ class MainActivity : ComponentActivity() {
                     }
                 },
                 onBindGesturePreview = { previewView -> bindCameraXGesture(previewView) },
+                onAssignSectorTarget = { sector, deviceId ->
+                    sectorTargetsState.value = if (deviceId == null) {
+                        sectorTargetsState.value - sector
+                    } else {
+                        sectorTargetsState.value + (sector to deviceId)
+                    }
+                },
                 onConnectCoordinator = { wsUrl, roomId ->
                     transferEngine.connectCoordinator(wsUrl, roomId, localDesc.deviceName)
                 },
                 onSelectEndpoint = { ep -> handleSelectEndpoint(ep) },
                 onSelectPeer = { peer -> selectedPeerIdState.value = peer.deviceId },
                 onPairPeer = { peer -> transferEngine.initiatePairing(peer) },
+                onRevokeTrusted = { deviceId -> transferEngine.revokeTrustedDevice(deviceId) },
+                onRotateIdentity = { transferEngine.rotateIdentity() },
                 onSendToPeer = { peerId ->
                     val items = queuedItemsState.value
                     if (items.isNotEmpty()) {
                         transferEngine.sendItems(peerId, items, encryptE2EE = true, byGesture = false)
                     }
+                },
+                onResumeTransfer = { transferId -> transferEngine.resumeInterruptedTransfer(transferId) },
+                onSendClipboardText = { targetId, text, allowSensitive ->
+                    val type = if (text.trim().startsWith("http://") || text.trim().startsWith("https://")) {
+                        "text/uri-list"
+                    } else "text/plain"
+                    transferEngine.sendClipboardItem(targetId, type, text, allowSensitive = allowSensitive)
+                },
+                onPullSystemClipboard = {
+                    transferEngine.clipboard.readLocalClipboardText()?.second
                 },
                 onRespondOffer = { transferId, accept ->
                     transferEngine.respondToIncomingOffer(transferId, accept)
@@ -149,6 +190,16 @@ class MainActivity : ComponentActivity() {
                 }
             )
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        transferEngine.clipboard.isAppInForeground = true
+    }
+
+    override fun onPause() {
+        super.onPause()
+        transferEngine.clipboard.isAppInForeground = false
     }
 
     private fun handleSelectEndpoint(ep: DiscoveredEndpoint) {
@@ -184,16 +235,21 @@ class MainActivity : ComponentActivity() {
                                 gestureStatusState.value = "Grabbed (${action.pose.name}) — release toward target"
                             }
                             is GestureAction.ThrowTriggered -> {
-                                gestureStatusState.value = "Throw detected! Dispatching..."
-                                val targetId = selectedPeerIdState.value
-                                    ?: transferEngine.peers.value.keys.firstOrNull()
+                                val resolved = HandGestureStateMachine.resolveGestureTarget(
+                                    angleDeg = action.angleDeg,
+                                    sectorAssignments = sectorTargetsState.value,
+                                    fallbackDeviceId = selectedPeerIdState.value
+                                        ?: transferEngine.peers.value.keys.firstOrNull()
+                                )
+                                gestureStatusState.value = "Throw ${action.sector.name} (${resolved.reason})"
+                                val targetId = resolved.deviceId
                                 val items = queuedItemsState.value
                                 if (targetId != null && items.isNotEmpty()) {
                                     transferEngine.sendItems(targetId, items, encryptE2EE = true, byGesture = true)
                                 }
                             }
                             GestureAction.Released -> {
-                                gestureStatusState.value = "Released"
+                                gestureStatusState.value = "Released (below throw threshold)"
                             }
                         }
                     }

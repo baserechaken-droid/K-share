@@ -50,8 +50,10 @@ import {
   type VisibilityMode,
 } from '../shared/protocol/kshareProtocol.ts';
 import {
+  arrayBufferToBase64,
   generateDeviceIdentityKeys,
   inspectClipboardSensitivity,
+  rotateDeviceIdentityKeys,
   type StoredDeviceKeyPair,
 } from './lib/cryptoEngine.ts';
 import {
@@ -169,8 +171,10 @@ export default function App() {
 
   // Clipboard UI state
   const [clipInput, setClipInput] = useState('');
+  const [clipImageBase64, setClipImageBase64] = useState<string | null>(null);
   const [sensitiveWarning, setSensitiveWarning] = useState<string[] | null>(null);
   const [clipboardSearch, setClipboardSearch] = useState('');
+  const clipImageInputRef = useRef<HTMLInputElement | null>(null);
 
   // Receive & History search/filter
   const [receiveSearch, setReceiveSearch] = useState('');
@@ -273,6 +277,7 @@ export default function App() {
             'webrtc-p2p',
             'ws-relay',
             'e2ee-aes-gcm',
+            'hkdf-sha256',
             'gesture-mediapipe',
             'clipboard-sync',
             'broadcast-multi',
@@ -320,6 +325,18 @@ export default function App() {
           onHistoryUpdated: async () => {
             const updated = await getTransferHistory();
             setTransferHistory(updated);
+          },
+          onTrustRevoked: async (deviceId) => {
+            const all = await getTrustedDevices();
+            const match = all.find((d) => d.deviceId === deviceId);
+            if (match) {
+              await upsertTrustedDevice({ ...match, revoked: true });
+              setTrustedDevices(await getTrustedDevices());
+            }
+          },
+          onTrustedPeerRotated: async (rotatedDevice) => {
+            await upsertTrustedDevice(rotatedDevice);
+            setTrustedDevices(await getTrustedDevices());
           },
         }
       );
@@ -494,13 +511,15 @@ export default function App() {
   };
 
   const handleSyncClipboard = async (forceSensitive = false) => {
-    if (!engineRef.current || !clipInput.trim()) return;
+    if (!engineRef.current || (!clipInput.trim() && !clipImageBase64)) return;
     if (!settings.clipboardSyncEnabled) {
       setBannerError('Clipboard synchronization is paused in Settings/Clipboard.');
       return;
     }
 
-    const check = inspectClipboardSensitivity(clipInput);
+    const check = clipInput.trim()
+      ? inspectClipboardSensitivity(clipInput)
+      : { isSensitive: false, reasons: [] };
     if (check.isSensitive && !forceSensitive) {
       setSensitiveWarning(check.reasons);
       return;
@@ -510,13 +529,19 @@ export default function App() {
     const count = await engineRef.current.sendClipboardToTrustedDevices(
       clipInput,
       forceSensitive || !check.isSensitive,
-      settings.autoDeleteClipboardMinutes
+      settings.autoDeleteClipboardMinutes,
+      clipImageBase64 || undefined
     );
 
     const localItem: LocalClipboardItem = {
       clipId: crypto.randomUUID(),
-      contentType: /^https?:\/\//i.test(clipInput.trim()) ? 'text/uri-list' : 'text/plain',
-      text: clipInput,
+      contentType: clipImageBase64
+        ? 'image/png'
+        : /^https?:\/\//i.test(clipInput.trim())
+          ? 'text/uri-list'
+          : 'text/plain',
+      text: clipInput.trim() || undefined,
+      imageBase64: clipImageBase64 || undefined,
       encrypted: true,
       sensitiveAuthorized: forceSensitive,
       expiresAt: Date.now() + settings.autoDeleteClipboardMinutes * 60 * 1000,
@@ -528,6 +553,7 @@ export default function App() {
     await saveClipboardItem(localItem);
     setClipboardItems(await getClipboardHistory());
     setClipInput('');
+    setClipImageBase64(null);
     if (count === 0) {
       setBannerError('Saved to local clipboard history. Pair a trusted device to sync remotely.');
     }
@@ -535,11 +561,45 @@ export default function App() {
 
   const handlePasteFromSystemClipboard = async () => {
     try {
+      if (navigator.clipboard?.read) {
+        try {
+          const items = await navigator.clipboard.read();
+          for (const item of items) {
+            if (item.types.includes('image/png')) {
+              const blob = await item.getType('image/png');
+              const buf = new Uint8Array(await blob.arrayBuffer());
+              setClipImageBase64(arrayBufferToBase64(buf));
+              return;
+            }
+          }
+        } catch {
+          // Fall through to readText
+        }
+      }
       const text = await navigator.clipboard.readText();
       if (text) setClipInput(text);
     } catch {
       setBannerError('Clipboard read permission was denied by the browser. Paste manually into the box.');
     }
+  };
+
+  const handleClipboardImageSelected = async (file: File | undefined) => {
+    if (!file) return;
+    const buf = new Uint8Array(await file.arrayBuffer());
+    setClipImageBase64(arrayBufferToBase64(buf));
+  };
+
+  const handleRotateIdentityKeys = async () => {
+    if (!keys || !engineRef.current) return;
+    const nextPrimary = await rotateDeviceIdentityKeys(keys);
+    await saveDeviceKeyPair(nextPrimary);
+    const tabId = sessionStorage.getItem('kshare_tab_id') || crypto.randomUUID().slice(0, 4);
+    const nextSessionKeys: StoredDeviceKeyPair = {
+      ...nextPrimary,
+      deviceId: `${nextPrimary.deviceId}-${tabId}`,
+    };
+    await engineRef.current.rotateIdentity(nextSessionKeys);
+    setKeys(nextSessionKeys);
   };
 
   const handleDownloadReceivedZip = async (items: ReceivedFileRecord[], bundleName: string) => {
@@ -1315,6 +1375,7 @@ export default function App() {
                           <button
                             type="button"
                             onClick={async () => {
+                              await engineRef.current?.revokeTrustedDevice(td.deviceId);
                               await removeTrustedDevice(td.deviceId);
                               setTrustedDevices(await getTrustedDevices());
                             }}
@@ -1474,19 +1535,63 @@ export default function App() {
                   </div>
                 )}
 
+                <input
+                  ref={clipImageInputRef}
+                  type="file"
+                  accept="image/png"
+                  className="hidden"
+                  onChange={(e) => {
+                    void handleClipboardImageSelected(e.target.files?.[0]);
+                    e.target.value = '';
+                  }}
+                />
+
+                {clipImageBase64 && (
+                  <div className="flex items-center justify-between gap-3 p-3 rounded-xl border border-blue-500/30 bg-blue-500/5">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <img
+                        src={`data:image/png;base64,${clipImageBase64}`}
+                        alt="Queued clipboard PNG"
+                        className="w-12 h-12 rounded-lg object-cover border border-neutral-200 dark:border-neutral-700"
+                      />
+                      <span className="text-xs font-medium text-neutral-700 dark:text-neutral-200">
+                        PNG image attached (will encrypt via HKDF + AES-256-GCM)
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setClipImageBase64(null)}
+                      className="p-1.5 rounded-lg text-neutral-500 hover:text-red-500 cursor-pointer"
+                      aria-label="Remove clipboard image"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <button
-                    type="button"
-                    onClick={() => void handlePasteFromSystemClipboard()}
-                    className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium rounded-lg border border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
-                  >
-                    <Clipboard className="w-3.5 h-3.5" />
-                    Read System Clipboard
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handlePasteFromSystemClipboard()}
+                      className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium rounded-lg border border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
+                    >
+                      <Clipboard className="w-3.5 h-3.5" />
+                      Read System Clipboard
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => clipImageInputRef.current?.click()}
+                      className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium rounded-lg border border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
+                    >
+                      <FileIcon className="w-3.5 h-3.5" />
+                      Attach PNG Image
+                    </button>
+                  </div>
 
                   <button
                     type="button"
-                    disabled={!clipInput.trim()}
+                    disabled={!clipInput.trim() && !clipImageBase64}
                     onClick={() => void handleSyncClipboard(false)}
                     className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white cursor-pointer"
                   >
@@ -1532,28 +1637,51 @@ export default function App() {
                       .filter((c) =>
                         !clipboardSearch.trim()
                           ? true
-                          : (c.text || '').toLowerCase().includes(clipboardSearch.toLowerCase())
+                          : (c.text || '').toLowerCase().includes(clipboardSearch.toLowerCase()) ||
+                            (c.contentType === 'image/png' && 'image png'.includes(clipboardSearch.toLowerCase()))
                       )
                       .map((item) => (
                         <div key={item.clipId} className="py-3.5 flex items-start justify-between gap-4">
-                          <div className="min-w-0">
-                            <p className="text-sm text-neutral-900 dark:text-neutral-100 break-words whitespace-pre-wrap">
-                              {item.text}
-                            </p>
+                          <div className="min-w-0 space-y-2">
+                            {item.contentType === 'image/png' && item.imageBase64 && (
+                              <img
+                                src={`data:image/png;base64,${item.imageBase64}`}
+                                alt="Synced clipboard image"
+                                className="max-h-40 rounded-lg border border-neutral-200 dark:border-neutral-700"
+                              />
+                            )}
+                            {item.text && (
+                              <p className="text-sm text-neutral-900 dark:text-neutral-100 break-words whitespace-pre-wrap">
+                                {item.text}
+                              </p>
+                            )}
                             <div className="text-xs text-neutral-500 mt-1 font-mono">
                               {item.direction === 'local' ? 'Sent by this device' : `From ${item.senderDeviceName}`}
+                              <span className="mx-2">·</span>
+                              {item.contentType}
                               <span className="mx-2">·</span>
                               {formatRelativeTime(item.createdAt)}
                             </div>
                           </div>
-                          <button
-                            type="button"
-                            onClick={() => item.text && void navigator.clipboard.writeText(item.text)}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 shrink-0 cursor-pointer"
-                          >
-                            <Copy className="w-3.5 h-3.5" />
-                            Copy
-                          </button>
+                          {item.contentType === 'image/png' && item.imageBase64 ? (
+                            <a
+                              href={`data:image/png;base64,${item.imageBase64}`}
+                              download={`kshare-clip-${item.clipId.slice(0, 8)}.png`}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 shrink-0 cursor-pointer"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              Save PNG
+                            </a>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => item.text && void navigator.clipboard.writeText(item.text)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 shrink-0 cursor-pointer"
+                            >
+                              <Copy className="w-3.5 h-3.5" />
+                              Copy
+                            </button>
+                          )}
                         </div>
                       ))}
                   </div>
@@ -1740,6 +1868,26 @@ export default function App() {
                     className="w-4 h-4 rounded text-blue-600 cursor-pointer"
                   />
                 </div>
+              </div>
+
+              {/* Identity Key Rotation */}
+              <div className="pt-5 border-t border-neutral-200 dark:border-neutral-800 flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">
+                    Cryptographic Identity &amp; Key Rotation
+                  </h3>
+                  <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5 font-mono">
+                    Epoch {keys?.keyEpoch || 1} · Fingerprint {keys?.fingerprint.slice(0, 16) || '...'} · HKDF-SHA256 / AES-256-GCM
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleRotateIdentityKeys()}
+                  className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium rounded-lg border border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
+                >
+                  <Lock className="w-3.5 h-3.5" />
+                  Rotate Device Keys
+                </button>
               </div>
 
               {/* App Installation & Share Sheet */}

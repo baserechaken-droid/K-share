@@ -4,7 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  buildCanonicalBeaconObject,
   buildCanonicalSigningObject,
+  buildChunkAadString,
+  buildHkdfSessionInfoString,
   canonicalJsonStringify,
   DEFAULT_CHUNK_SIZE_BYTES,
   isValidDeviceIdForFingerprint,
@@ -13,34 +16,51 @@ import {
   negotiateProtocolVersion,
   ReplayProtectionWindow,
   sanitizeRelativePath,
+  selectKeyAgreementScheme,
+  type LanDiscoveryBeacon,
   type ProtocolEnvelope,
 } from '../shared/protocol/kshareProtocol.ts';
+import cryptoVectors from '../shared/protocol/cryptoVectors.json' with { type: 'json' };
 import {
+  bufferToHex,
+  computeHmacSha256Base64,
   decryptAesGcm,
+  deriveHkdfRawBitsHex,
   deriveSasVerificationCode,
   deriveSharedAesKey,
   encryptAesGcm,
   generateDeviceIdentityKeys,
+  hexToUint8Array,
   inspectClipboardSensitivity,
   sha256Hex,
   signCanonicalPayload,
   StreamingSha256,
   verifyCanonicalPayload,
+  verifyHmacSha256Base64,
 } from '../src/lib/cryptoEngine.ts';
 import {
   classifyHandLandmarks,
   GestureInteractionStateMachine,
+  mapDirectionAngleToSector,
+  resolveGestureTarget,
   type HandLandmark,
 } from '../src/lib/gestureClassifier.ts';
 import {
+  computeDesktopHmacBase64,
   decryptDesktopAesGcm,
+  deriveDesktopHkdfSessionKeys,
   deriveDesktopSasCode,
   deriveDesktopSharedAesKey,
   encryptDesktopAesGcm,
+  inspectDesktopClipboardSensitivity,
   KShareDesktopAgent,
+  signCanonicalJson,
   signDesktopEnvelope,
+  verifyCanonicalJsonSignature,
   verifyDesktopEnvelopeSignature,
+  verifyDesktopHmacBase64,
 } from '../desktop/kshare-agent.ts';
+import { startDesktopGuiServer } from '../desktop/gui.ts';
 
 const tempDirs: string[] = [];
 afterEach(() => {
@@ -100,7 +120,13 @@ describe('K-SHARE Protocol & Replay Protection', () => {
   it('negotiates backward-compatible protocol versions and rejects incompatible ranges', () => {
     const ok = negotiateProtocolVersion('1.3.0', '1.0.0', KSHARE_PROTOCOL_VERSION, KSHARE_MIN_SUPPORTED_VERSION);
     expect(ok.compatible).toBe(true);
-    expect(ok.negotiatedVersion).toBe('1.0.0');
+    expect(ok.negotiatedVersion).toBe('1.1.0');
+
+    const backCompat = negotiateProtocolVersion('1.0.0', '1.0.0', KSHARE_PROTOCOL_VERSION, KSHARE_MIN_SUPPORTED_VERSION);
+    expect(backCompat.compatible).toBe(true);
+    expect(backCompat.negotiatedVersion).toBe('1.0.0');
+    expect(selectKeyAgreementScheme('1.0.0', ['e2ee-aes-gcm'])).toBe('ecdh-raw-v1');
+    expect(selectKeyAgreementScheme('1.1.0', ['hkdf-sha256'])).toBe('ecdh-hkdf-sha256-v1');
 
     const fail = negotiateProtocolVersion('2.5.0', '2.0.0', '1.4.0', '1.0.0');
     expect(fail.compatible).toBe(false);
@@ -420,7 +446,7 @@ describe('K-SHARE End-to-End Desktop Offline Coordinator, Trust Gate & Direct TC
         sock.close();
       });
     });
-    expect(wsErr).toContain('INVALID_SIGNATURE');
+    expect(wsErr).toContain('AUTH_FAILED');
 
     // 2. Mismatched whole-file SHA-256 MUST prevent file promotion from .kshare.part
     const recDir = makeTempDir('kshare-corrupt-out-');
@@ -531,6 +557,7 @@ describe('K-SHARE Local Gesture Recognition & False-Positive Rejection', () => {
       releaseLatchFrames: 2,
       cooldownMs: 500,
       throwVelocityThreshold: 0.4,
+      minHoldMs: 50,
     });
 
     const single = sm.processFrame(makePinchLandmarks(), 1000);
@@ -551,5 +578,207 @@ describe('K-SHARE Local Gesture Recognition & False-Positive Rejection', () => {
     expect(thrown.event?.type).toBe('throw-triggered');
     expect(thrown.event?.throwSpeed).toBeGreaterThan(0.4);
   });
+
+  it('rejects short micro-flicks below minHoldMs or minThrowDisplacement and resolves sector/fallback targets', () => {
+    const sm = new GestureInteractionStateMachine({
+      grabLatchFrames: 2,
+      releaseLatchFrames: 1,
+      cooldownMs: 200,
+      throwVelocityThreshold: 0.2,
+      minHoldMs: 250,
+      minThrowDisplacement: 0.12,
+    });
+    sm.processFrame(makePinchLandmarks(0, 0), 1000);
+    const latched = sm.processFrame(makePinchLandmarks(0, 0), 1050);
+    expect(latched.isGrabbing).toBe(true);
+
+    // Quick release with tiny displacement -> rejected as 'released' instead of 'throw-triggered'
+    const shortFlick = sm.processFrame(makeOpenPalmLandmarks(0.03, 0), 1120);
+    expect(shortFlick.event?.type).toBe('released');
+
+    expect(mapDirectionAngleToSector(-90)).toBe('up');
+    expect(mapDirectionAngleToSector(0)).toBe('right');
+    expect(mapDirectionAngleToSector(170)).toBe('left');
+
+    const calibrated = resolveGestureTarget(
+      { targetSector: 'right', throwDirectionAngleDeg: 5 },
+      ['peer-manual'],
+      ['peer-left', 'peer-right'],
+      { 'peer-left': 'left', 'peer-right': 'right' }
+    );
+    expect(calibrated.mode).toBe('calibrated-sector');
+    expect(calibrated.targetIds).toEqual(['peer-right']);
+
+    const fallback = resolveGestureTarget(
+      { targetSector: 'up', throwDirectionAngleDeg: -90 },
+      ['peer-manual'],
+      ['peer-left', 'peer-right'],
+      { 'peer-left': 'left' }
+    );
+    expect(fallback.mode).toBe('fallback-target-lock');
+    expect(fallback.targetIds).toEqual(['peer-manual']);
+  });
 });
+
+describe('K-SHARE v1.1 Cross-Platform Crypto Vectors, Beacons, Rotation & Loopback GUI Auth', () => {
+  it('matches shared/protocol/cryptoVectors.json bit-for-bit across Web Crypto and Node.js', async () => {
+    const rawSecret = hexToUint8Array(cryptoVectors.rawSecretHex);
+    const salt = Buffer.from(cryptoVectors.saltBase64, 'base64');
+    const infoEnc = buildHkdfSessionInfoString(
+      cryptoVectors.sessionId,
+      cryptoVectors.deviceIds[0],
+      cryptoVectors.deviceIds[1],
+      'enc-aes-256-gcm'
+    );
+    const infoAuth = buildHkdfSessionInfoString(
+      cryptoVectors.sessionId,
+      cryptoVectors.deviceIds[0],
+      cryptoVectors.deviceIds[1],
+      'auth-hmac-sha256'
+    );
+    expect(infoEnc).toBe(cryptoVectors.infoEnc);
+    expect(infoAuth).toBe(cryptoVectors.infoAuth);
+
+    // Web Crypto HKDF-SHA256 derivation (byteLength = 32)
+    const webEncHex = await deriveHkdfRawBitsHex(rawSecret, salt, infoEnc, 32);
+    const webAuthHex = await deriveHkdfRawBitsHex(rawSecret, salt, infoAuth, 32);
+    expect(webEncHex).toBe(cryptoVectors.expectedEncKeyHex);
+    expect(webAuthHex).toBe(cryptoVectors.expectedAuthKeyHex);
+
+    // Node.js HKDF-SHA256 derivation
+    const nodeEncKey = Buffer.from(
+      crypto.hkdfSync('sha256', Buffer.from(rawSecret), salt, Buffer.from(infoEnc, 'utf8'), 32)
+    );
+    const nodeAuthKey = Buffer.from(
+      crypto.hkdfSync('sha256', Buffer.from(rawSecret), salt, Buffer.from(infoAuth, 'utf8'), 32)
+    );
+    expect(nodeEncKey.toString('hex')).toBe(cryptoVectors.expectedEncKeyHex);
+    expect(nodeAuthKey.toString('hex')).toBe(cryptoVectors.expectedAuthKeyHex);
+
+    // Deterministic AES-256-GCM with AAD
+    const ivBuf = Buffer.from(cryptoVectors.ivBase64, 'base64');
+    const aadBuf = Buffer.from(cryptoVectors.aadUtf8, 'utf8');
+    const plainBuf = Buffer.from(cryptoVectors.plaintextUtf8, 'utf8');
+    const encRes = encryptDesktopAesGcm(nodeEncKey, plainBuf, { aadBytes: aadBuf, ivOverride: ivBuf });
+    expect(encRes.ciphertextBase64).toBe(cryptoVectors.expectedCiphertextWithTagBase64);
+
+    // Wrong AAD MUST fail decryption
+    expect(() =>
+      decryptDesktopAesGcm(nodeEncKey, cryptoVectors.ivBase64, encRes.ciphertextBase64, {
+        aadBytes: Buffer.from(buildChunkAadString('tx-bad', 'file-1', 0, plainBuf.length), 'utf8'),
+      })
+    ).toThrow();
+
+    // HMAC-SHA256 ciphertext-only (excluding 16-byte GCM tag) matches cryptoVectors.json
+    const combinedCtBytes = Buffer.from(encRes.ciphertextBase64, 'base64');
+    const ctOnlyBytes = combinedCtBytes.subarray(0, combinedCtBytes.length - 16);
+    const nodeHmacHex = crypto.createHmac('sha256', nodeAuthKey).update(ctOnlyBytes).digest('hex');
+    expect(nodeHmacHex).toBe(cryptoVectors.expectedCiphertextHmacHex);
+    const nodeTagB64 = computeDesktopHmacBase64(nodeAuthKey, ctOnlyBytes);
+    const webAuthCryptoKey = await globalThis.crypto.subtle.importKey(
+      'raw',
+      hexToUint8Array(webAuthHex) as BufferSource,
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign', 'verify']
+    );
+    const webTagB64 = await computeHmacSha256Base64(webAuthCryptoKey, ctOnlyBytes);
+    expect(nodeTagB64).toBe(webTagB64);
+    expect(verifyDesktopHmacBase64(nodeAuthKey, ctOnlyBytes, webTagB64)).toBe(true);
+    expect(await verifyHmacSha256Base64(webAuthCryptoKey, ctOnlyBytes, nodeTagB64)).toBe(true);
+    // Wire-format chunk auth tag (ivBase64|chunkSha256) matches between Node & Web Crypto
+    const chunkSha = crypto.createHash('sha256').update(plainBuf).digest('hex');
+    const wireInput = Buffer.from(`${cryptoVectors.ivBase64}|${chunkSha}`, 'utf8');
+    expect(computeDesktopHmacBase64(nodeAuthKey, wireInput)).toBe(
+      await computeHmacSha256Base64(webAuthCryptoKey, wireInput)
+    );
+    expect(bufferToHex(hexToUint8Array(webEncHex))).toBe(cryptoVectors.expectedEncKeyHex);
+
+    // Live ECDH HKDF session key agreement
+    const ecdhA = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const ecdhB = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const aKeys = deriveDesktopHkdfSessionKeys(
+      ecdhA.privateKey,
+      ecdhB.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+      { sessionId: 's-1', saltBase64: cryptoVectors.saltBase64, localDeviceId: 'dev-a', remoteDeviceId: 'dev-b' }
+    );
+    const bKeys = deriveDesktopHkdfSessionKeys(
+      ecdhB.privateKey,
+      ecdhA.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+      { sessionId: 's-1', saltBase64: cryptoVectors.saltBase64, localDeviceId: 'dev-b', remoteDeviceId: 'dev-a' }
+    );
+    expect(Buffer.compare(aKeys.encryptionKey, bKeys.encryptionKey)).toBe(0);
+    expect(Buffer.compare(aKeys.authKey, bKeys.authKey)).toBe(0);
+  });
+
+  it('signs and verifies v2 UDP LAN discovery beacons and rejects tampered ports', () => {
+    const agent = new KShareDesktopAgent({
+      roomId: 'lan-beacon-test',
+      stateDir: makeTempDir('kshare-beacon-state-'),
+      receiveDir: makeTempDir('kshare-beacon-out-'),
+    });
+    const desc = agent.getDescriptor();
+    const signingKp = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const spki = signingKp.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+    const unsigned: LanDiscoveryBeacon = {
+      kind: 'kshare-discovery-v2',
+      descriptor: { ...desc, publicKeySpki: spki },
+      tcpPort: 45123,
+      issuedAt: Date.now(),
+      nonce: crypto.randomBytes(8).toString('base64'),
+      signature: '',
+    };
+    const sig = signCanonicalJson(buildCanonicalBeaconObject(unsigned), signingKp.privateKey);
+    const signed: LanDiscoveryBeacon = { ...unsigned, signature: sig };
+    expect(verifyCanonicalJsonSignature(buildCanonicalBeaconObject(signed), signed.signature, spki)).toBe(true);
+    expect(
+      verifyCanonicalJsonSignature(buildCanonicalBeaconObject({ ...signed, tcpPort: 9999 }), signed.signature, spki)
+    ).toBe(false);
+    agent.stop();
+  });
+
+  it('enforces desktop clipboard sensitivity detection and loopback GUI Host/Bearer auth', async () => {
+    expect(inspectDesktopClipboardSensitivity('618204').isSensitive).toBe(true);
+    expect(inspectDesktopClipboardSensitivity('https://kshare.local/docs').isSensitive).toBe(false);
+
+    const agent = new KShareDesktopAgent({
+      roomId: 'gui-auth-test',
+      stateDir: makeTempDir('kshare-gui-state-'),
+      receiveDir: makeTempDir('kshare-gui-out-'),
+    });
+    const gui = await startDesktopGuiServer(agent, { port: 0, openWindow: false });
+    try {
+      const unauth = await fetch(`http://127.0.0.1:${gui.port}/api/state`);
+      expect(unauth.status).toBe(401);
+
+      const badHostStatus = await new Promise<number>((resolve, reject) => {
+        import('node:http').then((httpMod) => {
+          const req = httpMod.request(
+            {
+              host: '127.0.0.1',
+              port: gui.port,
+              path: '/api/state',
+              headers: { Host: 'evil.example.com', Authorization: `Bearer ${gui.token}` },
+            },
+            (res) => resolve(res.statusCode || 0)
+          );
+          req.on('error', reject);
+          req.end();
+        });
+      });
+      expect(badHostStatus).toBe(403);
+
+      const ok = await fetch(`http://127.0.0.1:${gui.port}/api/state`, {
+        headers: { Authorization: `Bearer ${gui.token}` },
+      });
+      expect(ok.status).toBe(200);
+      const data = (await ok.json()) as { descriptor: { deviceId: string } };
+      expect(data.descriptor.deviceId).toBe(agent.deviceId);
+    } finally {
+      await gui.close();
+      agent.stop();
+    }
+  });
+});
+
 

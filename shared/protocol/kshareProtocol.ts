@@ -4,11 +4,13 @@
  * shared across Web, Node Desktop Agent, Android (Kotlin), iOS (Swift), and Linux/Windows/macOS.
  */
 
-export const KSHARE_PROTOCOL_VERSION = '1.0.0' as const;
+export const KSHARE_PROTOCOL_VERSION = '1.1.0' as const;
 export const KSHARE_MIN_SUPPORTED_VERSION = '1.0.0' as const;
 export const DEFAULT_CHUNK_SIZE_BYTES = 256 * 1024; // 256 KiB
 export const MAX_CHUNK_SIZE_BYTES = 1024 * 1024; // 1 MiB
 export const SESSION_TTL_MS = 1000 * 60 * 60 * 12; // 12 hours
+export const UDP_DISCOVERY_PORT = 41234;
+export const UDP_MULTICAST_GROUP = '239.255.77.88';
 
 export type DevicePlatform =
   | 'android'
@@ -33,13 +35,23 @@ export type DeviceCapability =
   | 'chunk-resume'
   | 'webrtc-p2p'
   | 'ws-relay'
+  | 'local-tcp'
+  | 'udp-lan-discovery'
   | 'e2ee-aes-gcm'
+  | 'hkdf-sha256'
   | 'gesture-mediapipe'
   | 'clipboard-sync'
   | 'broadcast-multi';
 
+export type KeyAgreementScheme = 'ecdh-hkdf-sha256-v1' | 'ecdh-raw-v1';
+
 export type VisibilityMode = 'everyone' | 'trusted-only' | 'hidden';
 export type AcceptanceMode = 'always-ask' | 'auto-trusted';
+
+export interface TcpEndpointInfo {
+  host: string;
+  port: number;
+}
 
 export interface DeviceIdentityDescriptor {
   deviceId: string;
@@ -56,6 +68,19 @@ export interface DeviceIdentityDescriptor {
   visibility: VisibilityMode;
   roomId: string;
   lastSeenAt: number;
+  keyEpoch?: number;
+  tcpEndpoint?: TcpEndpointInfo;
+  wsCoordinatorUrl?: string;
+}
+
+export interface LanDiscoveryBeacon {
+  kind: 'kshare-discovery-v2';
+  descriptor: DeviceIdentityDescriptor;
+  tcpPort: number;
+  wsCoordinatorUrl?: string;
+  issuedAt: number;
+  nonce: string;
+  signature: string;
 }
 
 export interface FileEntryManifest {
@@ -98,6 +123,9 @@ export type KShareMessageType =
   | 'device:heartbeat'
   | 'device:list'
   | 'device:departed'
+  | 'coordinator:welcome'
+  | 'identity:rotate'
+  | 'trust:revoke'
   | 'capability:negotiate'
   | 'capability:ack'
   | 'pair:request'
@@ -120,11 +148,39 @@ export type KShareMessageType =
   | 'broadcast:group-init'
   | 'error';
 
+export interface CoordinatorWelcomePayload {
+  coordinatorId: string;
+  protocolVersion: string;
+  publicKeySpki: string;
+  fingerprint: string;
+  roomId: string;
+}
+
+export interface IdentityRotatePayload {
+  descriptor: DeviceIdentityDescriptor;
+  previousFingerprint: string;
+  rotatedAt: number;
+}
+
+export interface TrustRevokePayload {
+  deviceId: string;
+  fingerprint: string;
+  reason?: string;
+  revokedAt: number;
+}
+
 export interface CapabilityNegotiationPayload {
   supportedVersions: string[];
   preferredChunkSize: number;
   requestedCapabilities: DeviceCapability[];
   preferredTransport: TransportType;
+  supportedKeySchemes?: KeyAgreementScheme[];
+  sessionContext?: {
+    sessionId: string;
+    noncePrefixBase64: string;
+    keyEpoch: number;
+  };
+  tcpEndpoint?: TcpEndpointInfo;
 }
 
 export interface CapabilityAckPayload {
@@ -132,6 +188,9 @@ export interface CapabilityAckPayload {
   negotiatedChunkSize: number;
   agreedCapabilities: DeviceCapability[];
   selectedTransport: TransportType;
+  selectedKeyScheme?: KeyAgreementScheme;
+  sessionId?: string;
+  tcpEndpoint?: TcpEndpointInfo;
 }
 
 export interface PairRequestPayload {
@@ -172,6 +231,11 @@ export interface TransferOfferPayload {
   encryptedWithSessionKey: boolean;
   initiatedByGesture: boolean;
   expiresAt: number;
+  sessionId?: string;
+  sessionSaltBase64?: string;
+  keyScheme?: KeyAgreementScheme;
+  keyVersion?: number;
+  senderTcpEndpoint?: TcpEndpointInfo;
 }
 
 export interface TransferAcceptPayload {
@@ -180,6 +244,8 @@ export interface TransferAcceptPayload {
   conflictPolicy: 'ask' | 'replace' | 'rename' | 'skip';
   preferredTransport: TransportType;
   resumeFromChunks?: Record<string, number[]>; // fileId -> already verified chunk indices
+  selectedKeyScheme?: KeyAgreementScheme;
+  receiverTcpEndpoint?: TcpEndpointInfo;
 }
 
 export interface TransferChunkPayload {
@@ -191,6 +257,8 @@ export interface TransferChunkPayload {
   byteLength: number;
   chunkSha256: string;
   ivBase64?: string; // Present when E2EE AES-GCM encrypted
+  nonceCounter?: number;
+  authTagBase64?: string; // Optional HMAC-SHA256 binding tag using HKDF auth subkey
   dataBase64: string;
 }
 
@@ -204,6 +272,7 @@ export interface TransferAckPayload {
 export interface TransferCompletePayload {
   transferId: string;
   fileDigests?: Record<string, string>;
+  allChunksTransmitted?: boolean;
 }
 
 export interface TransferResumeRequestPayload {
@@ -225,6 +294,8 @@ export interface TransferVerifiedPayload {
   verifiedSha256: string;
   integrityValid: boolean;
   bytesReceived: number;
+  missingChunkIndices?: number[];
+  retryRequested?: boolean;
 }
 
 export interface ClipboardSyncPayload {
@@ -233,6 +304,8 @@ export interface ClipboardSyncPayload {
   text?: string;
   imageBase64?: string;
   ivBase64?: string;
+  sessionSaltBase64?: string;
+  keyScheme?: KeyAgreementScheme;
   encrypted: boolean;
   sensitiveAuthorized: boolean;
   expiresAt: number;
@@ -413,5 +486,60 @@ export function sanitizeRelativePath(rawPath: string): string {
     .map((seg) => seg.trim())
     .filter((seg) => seg.length > 0 && seg !== '.' && seg !== '..');
   return safeSegments.length > 0 ? safeSegments.join('/') : 'received-file';
+}
+
+export function buildCanonicalBeaconObject(
+  beacon: Pick<LanDiscoveryBeacon, 'kind' | 'descriptor' | 'tcpPort' | 'wsCoordinatorUrl' | 'issuedAt' | 'nonce'>
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    kind: beacon.kind,
+    descriptor: beacon.descriptor,
+    tcpPort: beacon.tcpPort,
+    issuedAt: beacon.issuedAt,
+    nonce: beacon.nonce,
+  };
+  if (beacon.wsCoordinatorUrl) {
+    out.wsCoordinatorUrl = beacon.wsCoordinatorUrl;
+  }
+  return out;
+}
+
+export function buildHkdfSessionInfoString(
+  sessionId: string,
+  deviceIdA: string,
+  deviceIdB: string,
+  purpose: 'enc-aes-256-gcm' | 'auth-hmac-sha256'
+): string {
+  const orderedIds = [deviceIdA, deviceIdB].sort().join(':');
+  return `KSHARE-v1.1|${sessionId}|${orderedIds}|${purpose}`;
+}
+
+export function buildChunkAadString(
+  transferId: string,
+  fileId: string,
+  chunkIndex: number,
+  byteLength: number
+): string {
+  return `${transferId}|${fileId}|${chunkIndex}|${byteLength}`;
+}
+
+export function buildClipboardAadString(clipId: string, senderDeviceId: string): string {
+  return `clip|${clipId}|${senderDeviceId}`;
+}
+
+export function selectKeyAgreementScheme(
+  remoteProtocolVersion?: string,
+  remoteCapabilities?: DeviceCapability[]
+): KeyAgreementScheme {
+  if (remoteCapabilities?.includes('hkdf-sha256')) {
+    return 'ecdh-hkdf-sha256-v1';
+  }
+  if (remoteProtocolVersion) {
+    const parts = remoteProtocolVersion.split('.').map((n) => parseInt(n, 10) || 0);
+    if ((parts[0] || 0) > 1 || ((parts[0] || 0) === 1 && (parts[1] || 0) >= 1)) {
+      return 'ecdh-hkdf-sha256-v1';
+    }
+  }
+  return 'ecdh-raw-v1';
 }
 

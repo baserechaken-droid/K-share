@@ -22,6 +22,9 @@ export interface GestureFrameResult {
   velocity: { vx: number; vy: number; speed: number };
 }
 
+export type TargetSector = 'left' | 'up' | 'right';
+export type TargetCalibrationMap = Record<string, TargetSector>;
+
 export interface GestureEvent {
   type: 'grab-started' | 'holding' | 'released' | 'throw-triggered';
   pose: GesturePose;
@@ -29,10 +32,67 @@ export interface GestureEvent {
   cursor: { x: number; y: number };
   throwDirectionAngleDeg?: number;
   throwSpeed?: number;
+  netDisplacement?: number;
+  holdDurationMs?: number;
+  targetSector?: TargetSector | null;
 }
 
 function dist2D(a: HandLandmark, b: HandLandmark): number {
   return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+/**
+ * Maps a 2D image-space throw vector angle (degrees, +x right, +y down)
+ * to a calibrated screen directional zone. Never infers physical 3D room coordinates.
+ */
+export function mapDirectionAngleToSector(angleDeg: number): TargetSector | null {
+  if (!Number.isFinite(angleDeg)) return null;
+  if (angleDeg >= -135 && angleDeg <= -45) return 'up';
+  if (angleDeg > -45 && angleDeg < 45) return 'right';
+  if (angleDeg > 135 || angleDeg < -135) return 'left';
+  return null;
+}
+
+export function resolveGestureTarget(
+  event: Pick<GestureEvent, 'targetSector' | 'throwDirectionAngleDeg'>,
+  selectedTargetIds: string[],
+  availablePeerIds: string[],
+  calibrationMap: TargetCalibrationMap = {}
+): {
+  targetIds: string[];
+  mode: 'calibrated-sector' | 'fallback-target-lock';
+  matchedSector: TargetSector | null;
+} {
+  const sector =
+    event.targetSector ??
+    (typeof event.throwDirectionAngleDeg === 'number'
+      ? mapDirectionAngleToSector(event.throwDirectionAngleDeg)
+      : null);
+
+  if (sector) {
+    const calibratedPeers = availablePeerIds.filter((id) => calibrationMap[id] === sector);
+    if (calibratedPeers.length > 0) {
+      return {
+        targetIds: calibratedPeers,
+        mode: 'calibrated-sector',
+        matchedSector: sector,
+      };
+    }
+  }
+
+  if (selectedTargetIds.length > 0) {
+    return {
+      targetIds: selectedTargetIds,
+      mode: 'fallback-target-lock',
+      matchedSector: null,
+    };
+  }
+
+  return {
+    targetIds: availablePeerIds.length > 0 ? [availablePeerIds[0]] : [],
+    mode: 'fallback-target-lock',
+    matchedSector: null,
+  };
 }
 
 /**
@@ -148,21 +208,29 @@ export function classifyHandLandmarks(
 
 /**
  * Stateful Gesture Debouncer & Grab-and-Throw State Machine
- * Prevents false positives by requiring consecutive high-confidence frames
- * before latching a grab and requiring intentional release or directional throw.
+ * Uses 4-frame EMA velocity smoothing, minimum grab hold duration, and
+ * displacement threshold gating to eliminate accidental flicks.
  */
 export class GestureInteractionStateMachine {
   private isGrabbing = false;
   private grabHoldFrames = 0;
+  private grabStartedAt = 0;
+  private grabOriginPalm?: { x: number; y: number };
   private releaseFrames = 0;
   private lastThrowTime = 0;
   private prevPalm?: { x: number; y: number; timestamp: number };
+  private smoothedVx = 0;
+  private smoothedVy = 0;
+  private velocitySamples = 0;
 
   private readonly minConfidence: number;
   private readonly grabLatchFrames: number;
   private readonly releaseLatchFrames: number;
   private readonly cooldownMs: number;
   private readonly throwVelocityThreshold: number;
+  private readonly minHoldMs: number;
+  private readonly minThrowDisplacement: number;
+  private readonly emaAlpha = 0.4; // ~4-frame exponential moving average
 
   constructor(options?: {
     minConfidence?: number;
@@ -170,19 +238,28 @@ export class GestureInteractionStateMachine {
     releaseLatchFrames?: number;
     cooldownMs?: number;
     throwVelocityThreshold?: number;
+    minHoldMs?: number;
+    minThrowDisplacement?: number;
   }) {
     this.minConfidence = options?.minConfidence ?? 0.72;
     this.grabLatchFrames = options?.grabLatchFrames ?? 4;
     this.releaseLatchFrames = options?.releaseLatchFrames ?? 3;
     this.cooldownMs = options?.cooldownMs ?? 1200;
     this.throwVelocityThreshold = options?.throwVelocityThreshold ?? 0.45;
+    this.minHoldMs = options?.minHoldMs ?? 180;
+    this.minThrowDisplacement = options?.minThrowDisplacement ?? 0.08;
   }
 
   reset(): void {
     this.isGrabbing = false;
     this.grabHoldFrames = 0;
+    this.grabStartedAt = 0;
+    this.grabOriginPalm = undefined;
     this.releaseFrames = 0;
     this.prevPalm = undefined;
+    this.smoothedVx = 0;
+    this.smoothedVy = 0;
+    this.velocitySamples = 0;
   }
 
   processFrame(landmarks: HandLandmark[], timestamp = Date.now()): {
@@ -190,11 +267,29 @@ export class GestureInteractionStateMachine {
     event: GestureEvent | null;
     isGrabbing: boolean;
   } {
-    const frame = classifyHandLandmarks(landmarks, this.prevPalm, timestamp);
-    this.prevPalm = { x: frame.palmCenter.x, y: frame.palmCenter.y, timestamp };
+    const rawFrame = classifyHandLandmarks(landmarks, this.prevPalm, timestamp);
+    this.prevPalm = { x: rawFrame.palmCenter.x, y: rawFrame.palmCenter.y, timestamp };
+
+    if (this.velocitySamples === 0) {
+      this.smoothedVx = rawFrame.velocity.vx;
+      this.smoothedVy = rawFrame.velocity.vy;
+    } else {
+      this.smoothedVx = this.emaAlpha * rawFrame.velocity.vx + (1 - this.emaAlpha) * this.smoothedVx;
+      this.smoothedVy = this.emaAlpha * rawFrame.velocity.vy + (1 - this.emaAlpha) * this.smoothedVy;
+    }
+    this.velocitySamples += 1;
+
+    const smoothedSpeed = Math.hypot(this.smoothedVx, this.smoothedVy);
+    const frame: GestureFrameResult = {
+      ...rawFrame,
+      velocity: {
+        vx: this.smoothedVx,
+        vy: this.smoothedVy,
+        speed: smoothedSpeed,
+      },
+    };
 
     if (frame.pose === 'none' || frame.confidence < this.minConfidence) {
-      // Decay grab hold slightly on dropped frame without instantly losing lock
       this.grabHoldFrames = Math.max(0, this.grabHoldFrames - 1);
       return { frame, event: null, isGrabbing: this.isGrabbing };
     }
@@ -208,6 +303,8 @@ export class GestureInteractionStateMachine {
         this.grabHoldFrames += 1;
         if (this.grabHoldFrames >= this.grabLatchFrames) {
           this.isGrabbing = true;
+          this.grabStartedAt = timestamp;
+          this.grabOriginPalm = { ...frame.palmCenter };
           this.releaseFrames = 0;
           event = {
             type: 'grab-started',
@@ -223,27 +320,47 @@ export class GestureInteractionStateMachine {
       if (isReleasePose) {
         this.releaseFrames += 1;
         if (this.releaseFrames >= this.releaseLatchFrames) {
+          const holdDurationMs = Math.max(0, timestamp - this.grabStartedAt);
+          const netDisplacement = this.grabOriginPalm
+            ? Math.hypot(
+                frame.palmCenter.x - this.grabOriginPalm.x,
+                frame.palmCenter.y - this.grabOriginPalm.y
+              )
+            : 0;
+
           this.isGrabbing = false;
           this.grabHoldFrames = 0;
           this.releaseFrames = 0;
-          this.lastThrowTime = timestamp;
+          this.grabOriginPalm = undefined;
 
-          if (frame.velocity.speed >= this.throwVelocityThreshold) {
-            const angle = (Math.atan2(frame.velocity.vy, frame.velocity.vx) * 180) / Math.PI;
+          // Reject accidental micro-flicks that released before minHoldMs or had tiny motion
+          if (
+            holdDurationMs >= this.minHoldMs &&
+            smoothedSpeed >= this.throwVelocityThreshold &&
+            netDisplacement >= this.minThrowDisplacement
+          ) {
+            this.lastThrowTime = timestamp;
+            const angle = (Math.atan2(this.smoothedVy, this.smoothedVx) * 180) / Math.PI;
             event = {
               type: 'throw-triggered',
               pose: frame.pose,
               confidence: frame.confidence,
               cursor: frame.palmCenter,
               throwDirectionAngleDeg: angle,
-              throwSpeed: frame.velocity.speed,
+              throwSpeed: smoothedSpeed,
+              netDisplacement,
+              holdDurationMs,
+              targetSector: mapDirectionAngleToSector(angle),
             };
           } else {
+            this.lastThrowTime = timestamp;
             event = {
               type: 'released',
               pose: frame.pose,
               confidence: frame.confidence,
               cursor: frame.palmCenter,
+              netDisplacement,
+              holdDurationMs,
             };
           }
         }

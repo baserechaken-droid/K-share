@@ -7,12 +7,14 @@ import android.security.keystore.KeyProperties
 import com.kshare.app.protocol.DeviceIdentityDescriptor
 import com.kshare.app.protocol.ProtocolCanonicalizer
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
 import java.security.KeyFactory
 import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.PrivateKey
 import java.security.PublicKey
+import java.security.SecureRandom
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
 import java.security.spec.PKCS8EncodedKeySpec
@@ -21,6 +23,7 @@ import java.util.Base64
 import javax.crypto.Cipher
 import javax.crypto.KeyAgreement
 import javax.crypto.KeyGenerator
+import javax.crypto.Mac
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -193,17 +196,78 @@ class CryptoIdentityManager(private val context: Context? = null) {
     }.getOrDefault(false)
 
     /**
-     * Derives the shared 32-byte AES-256-GCM key via ECDH P-256,
-     * compatible with Web Crypto subtle.deriveKey('ECDH', 'AES-GCM', 256) and Node crypto.diffieHellman().
+     * Derives the raw 32-byte ECDH P-256 shared secret for HKDF-SHA256 expansion.
      */
-    fun deriveSharedAesKey(remoteEcdhPublicSpkiBase64: String): SecretKey {
+    fun deriveEcdhSharedSecretBytes(remoteEcdhPublicSpkiBase64: String): ByteArray {
         val spki = Base64.getDecoder().decode(remoteEcdhPublicSpkiBase64)
         val remotePub = KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(spki))
         val ka = KeyAgreement.getInstance("ECDH")
         ka.init(loadEcdhPrivateKey())
         ka.doPhase(remotePub, true)
-        val rawSecret = ka.generateSecret()
+        return ka.generateSecret()
+    }
+
+    /**
+     * Derives the legacy raw 32-byte AES-256-GCM key via ECDH P-256 (ecdh-raw-v1 fallback).
+     */
+    fun deriveSharedAesKey(remoteEcdhPublicSpkiBase64: String): SecretKey {
+        val rawSecret = deriveEcdhSharedSecretBytes(remoteEcdhPublicSpkiBase64)
         return SecretKeySpec(rawSecret, 0, 32, "AES")
+    }
+
+    /**
+     * Derives independent AES-256-GCM encryption and HMAC-SHA256 authentication subkeys via HKDF-SHA256.
+     */
+    fun deriveHkdfSessionKeys(
+        rawSecret: ByteArray,
+        salt: ByteArray,
+        sessionId: String,
+        deviceIdA: String,
+        deviceIdB: String
+    ): Pair<SecretKey, ByteArray> {
+        return HkdfSha256.deriveSessionKeys(rawSecret, salt, sessionId, deviceIdA, deviceIdB)
+    }
+
+    /**
+     * Generates a unique 12-byte AES-GCM IV structured as [uint32BE counter || 8B CSPRNG].
+     */
+    fun generateUniqueSessionIv(counter: Int): ByteArray {
+        val buf = ByteBuffer.allocate(12)
+        buf.putInt(counter)
+        val rand = ByteArray(8)
+        SecureRandom().nextBytes(rand)
+        buf.put(rand)
+        return buf.array()
+    }
+
+    fun getKeyEpoch(): Int {
+        val prefs = context?.getSharedPreferences(prefsName, Context.MODE_PRIVATE) ?: return 1
+        return prefs.getInt("key_epoch", 1)
+    }
+
+    /**
+     * Rotates both ECDSA signing and ECDH P-256 keypairs in Android KeyStore, incrementing keyEpoch.
+     * Returns the previous fingerprint so peers can be notified via signed `identity:rotate`.
+     */
+    fun rotateIdentityKeys(): String {
+        val previousFingerprint = getFingerprintHex()
+        runCatching { keyStore.deleteEntry(signingAlias) }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching { keyStore.deleteEntry(ecdhAlias) }
+        } else {
+            context?.getSharedPreferences(prefsName, Context.MODE_PRIVATE)?.edit()
+                ?.remove("ecdh_spki_b64")
+                ?.remove("ecdh_priv_iv_b64")
+                ?.remove("ecdh_priv_enc_b64")
+                ?.apply()
+        }
+        val nextEpoch = getKeyEpoch() + 1
+        context?.getSharedPreferences(prefsName, Context.MODE_PRIVATE)?.edit()
+            ?.putInt("key_epoch", nextEpoch)
+            ?.apply()
+        ensureSigningKeyPair()
+        ensureEcdhKeyPair()
+        return previousFingerprint
     }
 
     fun deriveSasCode(
@@ -221,9 +285,21 @@ class CryptoIdentityManager(private val context: Context? = null) {
         return numeric.toString().padStart(6, '0')
     }
 
-    fun encryptAesGcm(key: SecretKey, plaintext: ByteArray): Pair<String, String> {
+    fun encryptAesGcm(
+        key: SecretKey,
+        plaintext: ByteArray,
+        iv: ByteArray? = null,
+        aad: ByteArray? = null
+    ): Pair<String, String> {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key)
+        if (iv != null) {
+            cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+        } else {
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+        }
+        if (aad != null && aad.isNotEmpty()) {
+            cipher.updateAAD(aad)
+        }
         val ciphertext = cipher.doFinal(plaintext)
         return Pair(
             Base64.getEncoder().encodeToString(cipher.iv),
@@ -231,12 +307,83 @@ class CryptoIdentityManager(private val context: Context? = null) {
         )
     }
 
-    fun decryptAesGcm(key: SecretKey, ivBase64: String, ciphertextBase64: String): ByteArray {
+    fun decryptAesGcm(
+        key: SecretKey,
+        ivBase64: String,
+        ciphertextBase64: String,
+        aad: ByteArray? = null
+    ): ByteArray {
         val iv = Base64.getDecoder().decode(ivBase64)
         val ct = Base64.getDecoder().decode(ciphertextBase64)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+        if (aad != null && aad.isNotEmpty()) {
+            cipher.updateAAD(aad)
+        }
         return cipher.doFinal(ct)
+    }
+}
+
+/**
+ * Pure Kotlin RFC 5869 HKDF-SHA256 & HMAC-SHA256 aligned bit-for-bit with Web Crypto, Node.js,
+ * and shared/protocol/cryptoVectors.json.
+ */
+object HkdfSha256 {
+    fun hmacSha256(key: ByteArray, data: ByteArray): ByteArray {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(key, "HmacSHA256"))
+        return mac.doFinal(data)
+    }
+
+    fun extract(salt: ByteArray, ikm: ByteArray): ByteArray {
+        val actualSalt = if (salt.isEmpty()) ByteArray(32) else salt
+        return hmacSha256(actualSalt, ikm)
+    }
+
+    fun expand(prk: ByteArray, info: ByteArray, length: Int = 32): ByteArray {
+        require(length in 1..(255 * 32)) { "Invalid HKDF output length: $length" }
+        val out = ByteArrayOutputStream()
+        var prev = ByteArray(0)
+        var counter = 1
+        while (out.size() < length) {
+            val mac = Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec(prk, "HmacSHA256"))
+            mac.update(prev)
+            mac.update(info)
+            mac.update(counter.toByte())
+            prev = mac.doFinal()
+            out.write(prev)
+            counter++
+        }
+        return out.toByteArray().copyOf(length)
+    }
+
+    fun deriveKey(ikm: ByteArray, salt: ByteArray, info: ByteArray, length: Int = 32): ByteArray {
+        return expand(extract(salt, ikm), info, length)
+    }
+
+    fun deriveSessionKeys(
+        rawSecret: ByteArray,
+        salt: ByteArray,
+        sessionId: String,
+        deviceIdA: String,
+        deviceIdB: String
+    ): Pair<SecretKey, ByteArray> {
+        val encInfo = ProtocolCanonicalizer.buildHkdfSessionInfoString(sessionId, deviceIdA, deviceIdB, "enc-aes-256-gcm")
+        val authInfo = ProtocolCanonicalizer.buildHkdfSessionInfoString(sessionId, deviceIdA, deviceIdB, "auth-hmac-sha256")
+        val encBytes = deriveKey(rawSecret, salt, encInfo.toByteArray(Charsets.UTF_8), 32)
+        val authBytes = deriveKey(rawSecret, salt, authInfo.toByteArray(Charsets.UTF_8), 32)
+        return SecretKeySpec(encBytes, "AES") to authBytes
+    }
+
+    fun computeAuthTagBase64(authKey: ByteArray, ciphertext: ByteArray): String {
+        return Base64.getEncoder().encodeToString(hmacSha256(authKey, ciphertext))
+    }
+
+    fun verifyAuthTagBase64(authKey: ByteArray, ciphertext: ByteArray, expectedBase64: String): Boolean {
+        val expected = runCatching { Base64.getDecoder().decode(expectedBase64) }.getOrNull() ?: return false
+        val actual = hmacSha256(authKey, ciphertext)
+        return MessageDigest.isEqual(actual, expected)
     }
 }
 

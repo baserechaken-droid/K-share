@@ -14,9 +14,12 @@ import {
   KSHARE_PROTOCOL_VERSION,
   negotiateProtocolVersion,
   ReplayProtectionWindow,
+  selectKeyAgreementScheme,
   type CapabilityAckPayload,
   type CapabilityNegotiationPayload,
+  type CoordinatorWelcomePayload,
   type DeviceIdentityDescriptor,
+  type IdentityRotatePayload,
   type ProtocolEnvelope,
   type ProtocolErrorPayload,
 } from './shared/protocol/kshareProtocol.ts';
@@ -61,9 +64,17 @@ const PORT = Number(process.env.PORT || 3000);
 const PEER_TTL_MS = 35_000;
 const PAIRING_TOKEN_TTL_MS = 5 * 60 * 1000;
 
+// Ephemeral per-boot coordinator ECDSA P-256 identity so all control messages are cryptographically authenticated
+const coordinatorKeyPair = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const coordinatorSpkiDer = coordinatorKeyPair.publicKey.export({ type: 'spki', format: 'der' });
+const coordinatorPublicKeySpki = coordinatorSpkiDer.toString('base64');
+const coordinatorFingerprint = crypto.createHash('sha256').update(coordinatorSpkiDer).digest('hex');
+let coordinatorSeq = Date.now() * 100;
+
 interface ConnectedPeer {
   socket: WebSocket;
   descriptor: DeviceIdentityDescriptor;
+  negotiatedVersion: string;
   lastHeartbeatAt: number;
   messageCountWindow: { count: number; resetAt: number };
 }
@@ -93,16 +104,24 @@ function buildServerEnvelope<T extends ProtocolEnvelope['type'], P>(
   payload: P,
   targetDeviceId?: string
 ): ProtocolEnvelope<T, P> {
-  return {
+  const env: ProtocolEnvelope<T, P> = {
     protocolVersion: KSHARE_PROTOCOL_VERSION,
     messageId: crypto.randomUUID(),
-    seq: Date.now(),
+    seq: coordinatorSeq++,
     timestamp: Date.now(),
     senderDeviceId: 'kshare-relay-coordinator',
     targetDeviceId,
     type,
     payload,
   };
+  const canonical = canonicalJsonStringify(buildCanonicalSigningObject(env));
+  env.signature = crypto
+    .sign('sha256', Buffer.from(canonical, 'utf8'), {
+      key: coordinatorKeyPair.privateKey,
+      dsaEncoding: 'ieee-p1363',
+    })
+    .toString('base64');
+  return env;
 }
 
 function broadcastRoomDeviceList(roomId: string): void {
@@ -168,6 +187,7 @@ async function startServer(): Promise<void> {
       status: 'ok',
       protocolVersion: KSHARE_PROTOCOL_VERSION,
       minSupportedVersion: KSHARE_MIN_SUPPORTED_VERSION,
+      coordinatorFingerprint,
       connectedDevices: peers.size,
       activeRooms: rooms.size,
       uptimeSeconds: Math.floor(process.uptime()),
@@ -184,6 +204,8 @@ async function startServer(): Promise<void> {
       protocolVersion: KSHARE_PROTOCOL_VERSION,
       minSupportedVersion: KSHARE_MIN_SUPPORTED_VERSION,
       defaultChunkSizeBytes: DEFAULT_CHUNK_SIZE_BYTES,
+      coordinatorPublicKeySpki,
+      coordinatorFingerprint,
       transports: [
         'wifi-p2p-direct',
         'local-wifi-quic',
@@ -193,8 +215,9 @@ async function startServer(): Promise<void> {
         'ble-discovery',
       ],
       security: {
-        identity: 'ECDSA-P256',
+        identity: 'ECDSA-P256-P1363',
         keyExchange: 'ECDH-P256',
+        keyDerivation: 'HKDF-SHA256',
         sessionCipher: 'AES-256-GCM',
         integrity: 'SHA-256',
         replayProtection: 'monotonic-seq-and-skew-window',
@@ -331,9 +354,25 @@ async function startServer(): Promise<void> {
         peers.set(desc.deviceId, {
           socket,
           descriptor: { ...desc, lastSeenAt: Date.now() },
+          negotiatedVersion: versionCheck.negotiatedVersion || KSHARE_MIN_SUPPORTED_VERSION,
           lastHeartbeatAt: Date.now(),
           messageCountWindow: { count: 0, resetAt: Date.now() + 10_000 },
         });
+
+        sendEnvelope(
+          socket,
+          buildServerEnvelope(
+            'coordinator:welcome',
+            {
+              coordinatorId: 'kshare-relay-coordinator',
+              protocolVersion: KSHARE_PROTOCOL_VERSION,
+              publicKeySpki: coordinatorPublicKeySpki,
+              fingerprint: coordinatorFingerprint,
+              roomId: desc.roomId,
+            } satisfies CoordinatorWelcomePayload,
+            desc.deviceId
+          )
+        );
 
         if (previousRoom && previousRoom !== desc.roomId) {
           broadcastRoomDeviceList(previousRoom);
@@ -394,16 +433,51 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      if (envelope.type === 'identity:rotate') {
+        const rot = envelope.payload as IdentityRotatePayload;
+        if (
+          !rot?.descriptor ||
+          !verifyNodeDescriptorIdentity(rot.descriptor) ||
+          rot.previousFingerprint !== senderPeer.descriptor.fingerprint
+        ) {
+          sendProtocolError(socket, 'AUTH_FAILED', 'Invalid key rotation descriptor', false, registeredDeviceId);
+          return;
+        }
+        const roomId = senderPeer.descriptor.roomId;
+        peers.delete(registeredDeviceId);
+        registeredDeviceId = rot.descriptor.deviceId;
+        peers.set(registeredDeviceId, {
+          socket,
+          descriptor: { ...rot.descriptor, lastSeenAt: Date.now() },
+          negotiatedVersion: senderPeer.negotiatedVersion,
+          lastHeartbeatAt: Date.now(),
+          messageCountWindow: senderPeer.messageCountWindow,
+        });
+        for (const peer of peers.values()) {
+          if (peer.descriptor.roomId === roomId && peer.descriptor.deviceId !== registeredDeviceId) {
+            sendEnvelope(peer.socket, envelope);
+          }
+        }
+        broadcastRoomDeviceList(roomId);
+        return;
+      }
+
       if (envelope.type === 'capability:negotiate') {
         const capReq = envelope.payload as CapabilityNegotiationPayload;
+        const selectedKeyScheme = selectKeyAgreementScheme(
+          senderPeer.negotiatedVersion,
+          capReq?.requestedCapabilities
+        );
         const ack: CapabilityAckPayload = {
-          negotiatedVersion: KSHARE_PROTOCOL_VERSION,
+          negotiatedVersion: senderPeer.negotiatedVersion,
           negotiatedChunkSize: Math.min(
             capReq?.preferredChunkSize || DEFAULT_CHUNK_SIZE_BYTES,
             512 * 1024
           ),
           agreedCapabilities: capReq?.requestedCapabilities || ['file-transfer', 'chunk-resume'],
           selectedTransport: capReq?.preferredTransport || 'webrtc-datachannel',
+          selectedKeyScheme,
+          sessionId: capReq?.sessionContext?.sessionId,
         };
         sendEnvelope(socket, buildServerEnvelope('capability:ack', ack, registeredDeviceId));
         return;
@@ -447,6 +521,14 @@ async function startServer(): Promise<void> {
       if (existing && existing.socket === socket) {
         const roomId = existing.descriptor.roomId;
         peers.delete(registeredDeviceId);
+        for (const peer of peers.values()) {
+          if (peer.descriptor.roomId === roomId) {
+            sendEnvelope(
+              peer.socket,
+              buildServerEnvelope('device:departed', { deviceId: registeredDeviceId }, peer.descriptor.deviceId)
+            );
+          }
+        }
         broadcastRoomDeviceList(roomId);
       }
     });
