@@ -47,6 +47,8 @@ import com.kshare.app.protocol.TrustRevokePayload
 import com.kshare.app.protocol.VisibilityMode
 import com.kshare.app.security.CryptoIdentityManager
 import com.kshare.app.security.HkdfSha256
+import com.kshare.app.storage.SharedStoragePublisher
+import com.kshare.app.storage.SharedStorageRules
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -145,6 +147,7 @@ class AdaptiveTransferEngine(private val context: Context) {
     val crypto = CryptoIdentityManager(context)
     private val db = KShareDatabase.getInstance(context)
     private val recoveryDao = db.transferRecoveryDao()
+    val storagePublisher = SharedStoragePublisher(context)
     val clipboard = ClipboardSyncCoordinator(context, crypto, db.clipboardHistoryDao())
 
     private val replayWindow = ReplayProtectionWindow()
@@ -172,6 +175,12 @@ class AdaptiveTransferEngine(private val context: Context) {
 
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage
+
+    private val _destinationLabel = MutableStateFlow(storagePublisher.getDestinationDisplayLabel())
+    val destinationLabel: StateFlow<String> = _destinationLabel
+
+    private val lastFgNotifyMs = AtomicLong(0L)
+    private val lastDbPersistChunk = ConcurrentHashMap<String, Int>()
 
     val clipboardHistory: StateFlow<List<ClipboardHistoryEntity>> = clipboard.history
 
@@ -213,6 +222,7 @@ class AdaptiveTransferEngine(private val context: Context) {
         val senderDeviceId: String,
         val name: String,
         val relativePath: String,
+        val mimeType: String,
         val partFile: File,
         val expectedSize: Long,
         val expectedSha256: String,
@@ -223,6 +233,18 @@ class AdaptiveTransferEngine(private val context: Context) {
         val receivedChunks: MutableSet<Int> = mutableSetOf(),
         val chunkHashes: MutableMap<Int, String> = mutableMapOf()
     )
+
+    fun setCustomSafDestination(treeUri: Uri) {
+        storagePublisher.saveCustomSafDestination(treeUri)
+        _destinationLabel.value = storagePublisher.getDestinationDisplayLabel()
+        _statusMessage.value = "Destination updated: ${_destinationLabel.value}"
+    }
+
+    fun resetDestinationToDefaultDownloads() {
+        storagePublisher.clearCustomSafDestination()
+        _destinationLabel.value = storagePublisher.getDestinationDisplayLabel()
+        _statusMessage.value = "Destination reset to ${_destinationLabel.value}"
+    }
 
     init {
         loadTrustedDevices()
@@ -704,8 +726,20 @@ class AdaptiveTransferEngine(private val context: Context) {
                 deriveKeyBundle(negotiatedScheme, ecdhSpki, req.senderDeviceId, sessionId, req.offer.sessionSaltBase64)
             } else null
 
+            val availableForTemp = storagePublisher.getAvailableBytesForTempStorage()
+            if (!SharedStorageRules.hasSufficientSpace(availableForTemp, req.offer.totalBytes)) {
+                sendEnvelope(
+                    "transfer:reject",
+                    TransferRejectPayload(transferId, "Insufficient storage space on recipient device"),
+                    req.senderDeviceId
+                )
+                _statusMessage.value = "Declined transfer: insufficient storage space"
+                return@launch
+            }
+
             val resumeMap = mutableMapOf<String, List<Int>>()
-            val tempDir = File(context.cacheDir, "kshare_parts/$transferId").apply { mkdirs() }
+            // Durable app storage (filesDir), NEVER cacheDir, so OS cleanup cannot erase resumable progress.
+            val tempDir = File(context.filesDir, "kshare_pending_parts/$transferId").apply { mkdirs() }
             val now = System.currentTimeMillis()
 
             recoveryDao.upsertManifest(
@@ -722,7 +756,10 @@ class AdaptiveTransferEngine(private val context: Context) {
                     totalBytes = req.offer.totalBytes,
                     state = "transferring",
                     createdAt = now,
-                    updatedAt = now
+                    updatedAt = now,
+                    destinationUri = storagePublisher.getCustomSafTreeUri()?.toString(),
+                    destinationLabel = storagePublisher.getDestinationDisplayLabel(),
+                    publishState = "pending"
                 )
             )
 
@@ -735,6 +772,7 @@ class AdaptiveTransferEngine(private val context: Context) {
                     senderDeviceId = req.senderDeviceId,
                     name = f.name,
                     relativePath = safeRel,
+                    mimeType = f.mimeType,
                     partFile = partFile,
                     expectedSize = f.size,
                     expectedSha256 = f.sha256,
@@ -759,7 +797,8 @@ class AdaptiveTransferEngine(private val context: Context) {
                         chunkHashesJson = "{}",
                         partFilePath = partFile.absolutePath,
                         state = "transferring",
-                        updatedAt = now
+                        updatedAt = now,
+                        tempStorageKind = "files"
                     )
                 )
             }
@@ -1127,6 +1166,15 @@ class AdaptiveTransferEngine(private val context: Context) {
             return
         }
 
+        val availableBytes = storagePublisher.getAvailableBytesForTempStorage()
+        if (!SharedStorageRules.hasSufficientSpace(availableBytes, plainBytes.size.toLong())) {
+            scope.launch {
+                sendEnvelope("transfer:ack", TransferAckPayload(chunk.transferId, chunk.fileId, chunk.chunkIndex, "storage-full"), senderId)
+            }
+            _statusMessage.value = "Transfer paused: insufficient device storage"
+            return
+        }
+
         if (!writeVerifiedTempChunk(state.partFile, chunk.byteOffset, plainBytes, chunk.chunkSha256)) {
             scope.launch {
                 sendEnvelope("transfer:ack", TransferAckPayload(chunk.transferId, chunk.fileId, chunk.chunkIndex, "checksum-mismatch"), senderId)
@@ -1140,23 +1188,43 @@ class AdaptiveTransferEngine(private val context: Context) {
         if (cur != null) {
             updateProgress(chunk.transferId, cur.peerName, "receive", cur.bytesTransferred + plainBytes.size, cur.totalBytes, "transferring")
         }
+
+        // Batch DB writes on large files (every 4 chunks / ~1 MB) plus always persist first & final chunks
+        val fileKey = "${chunk.transferId}:${chunk.fileId}"
+        val receivedCount = state.receivedChunks.size
+        val lastPersisted = lastDbPersistChunk[fileKey] ?: 0
+        val shouldPersistNow = receivedCount == 1 ||
+            receivedCount >= state.totalChunks ||
+            receivedCount - lastPersisted >= 4 ||
+            state.totalChunks <= 8
+
         scope.launch {
-            recoveryDao.updateFileProgress(
-                transferId = chunk.transferId,
-                fileId = chunk.fileId,
-                receivedChunksJson = TransferRecoveryCodec.encodeChunkSet(state.receivedChunks),
-                chunkHashesJson = TransferRecoveryCodec.encodeChunkHashes(state.chunkHashes),
-                state = "transferring"
-            )
+            if (shouldPersistNow) {
+                lastDbPersistChunk[fileKey] = receivedCount
+                recoveryDao.updateFileProgress(
+                    transferId = chunk.transferId,
+                    fileId = chunk.fileId,
+                    receivedChunksJson = TransferRecoveryCodec.encodeChunkSet(state.receivedChunks),
+                    chunkHashesJson = TransferRecoveryCodec.encodeChunkHashes(state.chunkHashes),
+                    state = "transferring"
+                )
+            }
             sendEnvelope("transfer:ack", TransferAckPayload(chunk.transferId, chunk.fileId, chunk.chunkIndex, "ok"), senderId)
         }
     }
 
+    /**
+     * Strict 9-step safe transfer publishing sequence:
+     * 1-4 already persisted in durable filesDir + Room -> 5 verify full size & SHA-256 ->
+     * 6 publish to Download/K-SHARE (MediaStore) or persisted SAF destination ->
+     * 7 confirm destination write succeeded -> 8 mark completed & send transfer:verified ->
+     * 9 remove durable temp file ONLY after confirmed publication.
+     */
     private fun handleTransferComplete(senderId: String, complete: TransferCompletePayload) {
         val digests = complete.fileDigests ?: emptyMap()
-        val exportRoot = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "K-SHARE").apply { mkdirs() }
-
+        val peerName = _peers.value[senderId]?.deviceName ?: senderId
         var allValid = true
+
         for ((key, state) in incomingTrackers.entries) {
             if (!key.startsWith("${complete.transferId}:") || state.senderDeviceId != senderId) continue
             val expectedSha = (digests[state.fileId] ?: state.expectedSha256).lowercase()
@@ -1183,6 +1251,17 @@ class AdaptiveTransferEngine(private val context: Context) {
                 continue
             }
 
+            // Flush final chunk map before verification
+            scope.launch {
+                recoveryDao.updateFileProgress(
+                    state.transferId,
+                    state.fileId,
+                    TransferRecoveryCodec.encodeChunkSet(state.receivedChunks),
+                    TransferRecoveryCodec.encodeChunkHashes(state.chunkHashes),
+                    "verifying"
+                )
+            }
+
             val digest = MessageDigest.getInstance("SHA-256")
             state.partFile.inputStream().use { input ->
                 val buf = ByteArray(64 * 1024)
@@ -1193,49 +1272,98 @@ class AdaptiveTransferEngine(private val context: Context) {
                 }
             }
             val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-            val valid = state.partFile.length() == state.expectedSize && actualSha == expectedSha
+            val integrityValid = state.partFile.length() == state.expectedSize && actualSha == expectedSha
 
-            if (valid) {
-                val dest = File(exportRoot, state.relativePath)
-                if (dest.canonicalPath.startsWith(exportRoot.canonicalPath + File.separator)) {
-                    dest.parentFile?.mkdirs()
-                    state.partFile.copyTo(dest, overwrite = true)
-                    state.partFile.delete()
-                }
-                incomingTrackers.remove(key)
+            if (!integrityValid) {
+                allValid = false
+                updateProgress(complete.transferId, peerName, "receive", state.partFile.length(), state.expectedSize, "failed")
                 scope.launch {
-                    recoveryDao.updateFileProgress(
-                        state.transferId,
-                        state.fileId,
-                        TransferRecoveryCodec.encodeChunkSet(state.receivedChunks),
-                        TransferRecoveryCodec.encodeChunkHashes(state.chunkHashes),
-                        "completed"
+                    recoveryDao.markFilePublishFailed(state.transferId, state.fileId, "SHA-256 verification failed")
+                    sendEnvelope(
+                        "transfer:verified",
+                        TransferVerifiedPayload(
+                            transferId = complete.transferId,
+                            fileId = state.fileId,
+                            verifiedSha256 = actualSha,
+                            integrityValid = false,
+                            bytesReceived = state.partFile.length(),
+                            retryRequested = true
+                        ),
+                        senderId
                     )
                 }
-                updateProgress(complete.transferId, _peers.value[senderId]?.deviceName ?: senderId, "receive", state.expectedSize, state.expectedSize, "completed", actualSha)
-            } else {
-                allValid = false
-                updateProgress(complete.transferId, _peers.value[senderId]?.deviceName ?: senderId, "receive", state.partFile.length(), state.expectedSize, "failed")
+                continue
             }
 
-            scope.launch {
-                sendEnvelope(
-                    "transfer:verified",
-                    TransferVerifiedPayload(
-                        transferId = complete.transferId,
+            // Publish verified durable temp file into shared Downloads/K-SHARE or persisted SAF folder
+            updateProgress(complete.transferId, peerName, "receive", state.expectedSize, state.expectedSize, "publishing")
+            val publishResult = storagePublisher.publishVerifiedFile(
+                verifiedTempFile = state.partFile,
+                relativePath = state.relativePath,
+                mimeType = state.mimeType,
+                expectedSize = state.expectedSize,
+                expectedSha256Hex = actualSha
+            )
+
+            publishResult.onSuccess { published ->
+                // Clean up durable temp file ONLY after confirmed publication
+                runCatching { state.partFile.delete() }
+                runCatching {
+                    state.partFile.parentFile?.takeIf { it.list()?.isEmpty() == true }?.delete()
+                }
+                incomingTrackers.remove(key)
+                lastDbPersistChunk.remove(key)
+                scope.launch {
+                    recoveryDao.markFilePublished(
+                        transferId = state.transferId,
                         fileId = state.fileId,
-                        verifiedSha256 = actualSha,
-                        integrityValid = valid,
-                        bytesReceived = state.partFile.length(),
-                        retryRequested = !valid
-                    ),
-                    senderId
-                )
+                        publishedUri = published.uri,
+                        publishedDisplayName = published.displayName
+                    )
+                    sendEnvelope(
+                        "transfer:verified",
+                        TransferVerifiedPayload(
+                            transferId = complete.transferId,
+                            fileId = state.fileId,
+                            verifiedSha256 = actualSha,
+                            integrityValid = true,
+                            bytesReceived = published.bytesWritten,
+                            retryRequested = false
+                        ),
+                        senderId
+                    )
+                }
+                updateProgress(complete.transferId, peerName, "receive", published.bytesWritten, state.expectedSize, "completed", actualSha)
+                _statusMessage.value = "Saved ${published.displayName} to ${published.relativeFolder.ifBlank { storagePublisher.getDestinationDisplayLabel() }}"
+            }.onFailure { err ->
+                allValid = false
+                // Retain durable temp file so user can free space or fix destination without re-downloading!
+                updateProgress(complete.transferId, peerName, "receive", state.partFile.length(), state.expectedSize, "publish-failed")
+                _statusMessage.value = "Verified temp file retained — publish failed: ${err.message}"
+                scope.launch {
+                    recoveryDao.markFilePublishFailed(state.transferId, state.fileId, err.message ?: "Shared storage publish failed")
+                    sendEnvelope(
+                        "transfer:verified",
+                        TransferVerifiedPayload(
+                            transferId = complete.transferId,
+                            fileId = state.fileId,
+                            verifiedSha256 = actualSha,
+                            integrityValid = false,
+                            bytesReceived = state.partFile.length(),
+                            retryRequested = false
+                        ),
+                        senderId
+                    )
+                }
             }
         }
 
         scope.launch {
-            recoveryDao.updateManifestState(complete.transferId, if (allValid) "completed" else "failed")
+            recoveryDao.updateManifestPublishState(
+                transferId = complete.transferId,
+                state = if (allValid) "completed" else "failed",
+                publishState = if (allValid) "published" else "publish-failed"
+            )
         }
     }
 
@@ -1388,9 +1516,27 @@ class AdaptiveTransferEngine(private val context: Context) {
         state: String,
         verifiedSha256: String? = null
     ) {
-        _transfers.value = _transfers.value + (
+        val nextMap = _transfers.value + (
             transferId to AndroidTransferProgress(transferId, peerName, direction, bytesTransferred, totalBytes, state, verifiedSha256)
         )
+        _transfers.value = nextMap
+
+        val activeCount = nextMap.values.count { it.state == "transferring" || it.state == "verifying" || it.state == "publishing" }
+        if (activeCount > 0) {
+            val now = System.currentTimeMillis()
+            if (state != "transferring" || now - lastFgNotifyMs.get() >= 500L) {
+                lastFgNotifyMs.set(now)
+                val pct = if (totalBytes > 0) ((bytesTransferred * 100L) / totalBytes).toInt().coerceIn(0, 100) else -1
+                TransferForegroundService.startOrUpdate(
+                    context,
+                    title = if (direction == "receive") "Receiving from $peerName" else "Sending to $peerName",
+                    detail = "$state${if (pct >= 0) " · $pct%" else ""}",
+                    progress = pct
+                )
+            }
+        } else {
+            TransferForegroundService.stop(context)
+        }
     }
 
     private fun loadTrustedDevices() {
@@ -1412,6 +1558,7 @@ class AdaptiveTransferEngine(private val context: Context) {
     }
 
     fun dispose() {
+        TransferForegroundService.stop(context)
         webSocket?.close(1000, "Disposed")
         runCatching { localTcpServer?.close() }
         tcpSockets.values.forEach { runCatching { it.close() } }

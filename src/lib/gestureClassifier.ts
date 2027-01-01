@@ -60,7 +60,7 @@ export function resolveGestureTarget(
   calibrationMap: TargetCalibrationMap = {}
 ): {
   targetIds: string[];
-  mode: 'calibrated-sector' | 'fallback-target-lock';
+  mode: 'calibrated-sector' | 'fallback-target-lock' | 'no-target-selected';
   matchedSector: TargetSector | null;
 } {
   const sector =
@@ -89,8 +89,8 @@ export function resolveGestureTarget(
   }
 
   return {
-    targetIds: availablePeerIds.length > 0 ? [availablePeerIds[0]] : [],
-    mode: 'fallback-target-lock',
+    targetIds: [],
+    mode: 'no-target-selected',
     matchedSector: null,
   };
 }

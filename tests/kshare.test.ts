@@ -52,6 +52,8 @@ import {
   deriveDesktopSasCode,
   deriveDesktopSharedAesKey,
   encryptDesktopAesGcm,
+  getUniqueDestPath,
+  hasSufficientDesktopDiskSpace,
   inspectDesktopClipboardSensitivity,
   KShareDesktopAgent,
   signCanonicalJson,
@@ -617,6 +619,16 @@ describe('K-SHARE Local Gesture Recognition & False-Positive Rejection', () => {
     );
     expect(fallback.mode).toBe('fallback-target-lock');
     expect(fallback.targetIds).toEqual(['peer-manual']);
+
+    // CRITICAL safety invariant: when neither calibrated nor explicitly selected, never pick peer[0]
+    const unselected = resolveGestureTarget(
+      { targetSector: 'up', throwDirectionAngleDeg: -90 },
+      [],
+      ['peer-unintended-1', 'peer-unintended-2'],
+      {}
+    );
+    expect(unselected.mode).toBe('no-target-selected');
+    expect(unselected.targetIds).toEqual([]);
   });
 });
 
@@ -780,5 +792,92 @@ describe('K-SHARE v1.1 Cross-Platform Crypto Vectors, Beacons, Rotation & Loopba
     }
   });
 });
+
+describe('K-SHARE Storage Safety, Collision Handling, Multi-Recipient & Large Streaming Transfers', () => {
+  it('resolves duplicate filenames safely without overwriting existing files and validates disk space checks', () => {
+    const dir = makeTempDir('kshare-dup-');
+    const original = path.join(dir, 'report.txt');
+    fs.writeFileSync(original, 'original-v1');
+    expect(getUniqueDestPath(original)).toBe(path.join(dir, 'report (1).txt'));
+
+    fs.writeFileSync(path.join(dir, 'report (1).txt'), 'copy-1');
+    expect(getUniqueDestPath(original)).toBe(path.join(dir, 'report (2).txt'));
+
+    // Existing file stays completely intact
+    expect(fs.readFileSync(original, 'utf8')).toBe('original-v1');
+
+    // Disk-space guard rejects impossible/negative byte counts
+    expect(hasSufficientDesktopDiskSpace(dir, -1)).toBe(false);
+    expect(hasSufficientDesktopDiskSpace(dir, Number.MAX_SAFE_INTEGER)).toBe(false);
+    expect(hasSufficientDesktopDiskSpace(dir, 1024, 0)).toBe(true);
+  });
+
+  it('streams a multi-MB multi-chunk E2EE file and broadcasts to multiple recipients with verified SHA-256', async () => {
+    const srcDir = makeTempDir('kshare-stream-src-');
+    const outA = makeTempDir('kshare-stream-a-');
+    const outB = makeTempDir('kshare-stream-b-');
+
+    // 1.5 MiB payload spans 6 x 256 KiB chunks
+    const payloadBytes = crypto.randomBytes(6 * DEFAULT_CHUNK_SIZE_BYTES + 123);
+    const srcFile = path.join(srcDir, 'archive.bin');
+    fs.writeFileSync(srcFile, payloadBytes);
+    const expectedSha = crypto.createHash('sha256').update(payloadBytes).digest('hex');
+
+    const verifiedDigests: Record<string, string> = {};
+    const sender = new KShareDesktopAgent({
+      roomId: 'multi-stream-room',
+      stateDir: makeTempDir('kshare-ms-s-'),
+      receiveDir: srcDir,
+    });
+    const coord = await sender.startLanCoordinator(0);
+    await sender.start();
+
+    const recvA = new KShareDesktopAgent({
+      serverUrl: coord.wsUrl,
+      roomId: 'multi-stream-room',
+      stateDir: makeTempDir('kshare-ms-a-'),
+      receiveDir: outA,
+      onIncomingOffer: (ev) => ev.accept('rename'),
+      onFileVerified: (ev) => {
+        verifiedDigests.A = ev.sha256;
+      },
+    });
+    const recvB = new KShareDesktopAgent({
+      serverUrl: coord.wsUrl,
+      roomId: 'multi-stream-room',
+      stateDir: makeTempDir('kshare-ms-b-'),
+      receiveDir: outB,
+      onIncomingOffer: (ev) => ev.accept('rename'),
+      onFileVerified: (ev) => {
+        verifiedDigests.B = ev.sha256;
+      },
+    });
+
+    await recvA.start();
+    await recvB.start();
+    await new Promise((r) => setTimeout(r, 120));
+
+    // Pre-seed duplicate file on recipient A to verify collision-safe rename preserves existing user file
+    fs.writeFileSync(path.join(outA, 'archive.bin'), 'existing-user-data');
+
+    await sender.sendPaths([srcFile], [recvA.deviceId, recvB.deviceId], { encryptE2EE: true });
+
+    // Wait up to 3s for all 6 encrypted chunks + SHA-256 verification ACKs to settle on both peers
+    for (let i = 0; i < 60 && (!verifiedDigests.A || !verifiedDigests.B); i++) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+
+    expect(verifiedDigests.A).toBe(expectedSha);
+    expect(verifiedDigests.B).toBe(expectedSha);
+    expect(fs.readFileSync(path.join(outA, 'archive.bin'), 'utf8')).toBe('existing-user-data');
+    expect(Buffer.compare(fs.readFileSync(path.join(outA, 'archive (1).bin')), payloadBytes)).toBe(0);
+    expect(Buffer.compare(fs.readFileSync(path.join(outB, 'archive.bin')), payloadBytes)).toBe(0);
+
+    recvA.stop();
+    recvB.stop();
+    sender.stop();
+  });
+});
+
 
 

@@ -2,14 +2,20 @@ package com.kshare.app.gesture
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Matrix
 import android.os.SystemClock
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import com.google.mediapipe.framework.image.BitmapImageBuilder
 import com.google.mediapipe.tasks.core.BaseOptions
+import com.google.mediapipe.tasks.vision.core.ImageProcessingOptions
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.atan2
 import kotlin.math.hypot
 
@@ -38,16 +44,32 @@ data class ResolvedGestureTarget(
     val reason: String
 )
 
+sealed class GestureModelState {
+    object Idle : GestureModelState()
+    object Loading : GestureModelState()
+    data class Ready(val initDurationMs: Long) : GestureModelState()
+    data class Error(val message: String) : GestureModelState()
+}
+
+data class GesturePerfMetrics(
+    val modelInitMs: Long = 0L,
+    val framesProcessed: Long = 0L,
+    val framesDropped: Long = 0L,
+    val avgFrameMs: Double = 0.0,
+    val lastFrameMs: Long = 0L
+)
+
 /**
  * Local MediaPipe 21-landmark classifier & debouncer for Android CameraX pipeline.
  * Mirrors src/lib/gestureClassifier.ts with 4-frame EMA velocity smoothing, minimum hold duration,
  * net displacement rejection, and explicit directional sector + manual fallback target resolution.
+ * NEVER dispatches to an unintended random peer when no target is calibrated or explicitly locked.
  */
 class HandGestureStateMachine(
-    private val minConfidence: Float = 0.72f,
-    private val grabLatchFrames: Int = 4,
-    private val releaseLatchFrames: Int = 3,
-    private val throwSpeedThreshold: Float = 0.45f,
+    private val minConfidence: Float = 0.68f,
+    private val grabLatchFrames: Int = 3,
+    private val releaseLatchFrames: Int = 2,
+    private val throwSpeedThreshold: Float = 0.42f,
     private val minHoldMs: Long = 180L,
     private val minThrowDisplacement: Float = 0.08f,
     private val emaAlpha: Float = 0.4f
@@ -64,6 +86,21 @@ class HandGestureStateMachine(
     private var emaVx = 0f
     private var emaVy = 0f
     private var hasVelocitySample = false
+
+    fun reset() {
+        isGrabbing = false
+        grabCount = 0
+        releaseCount = 0
+        grabStartMs = 0L
+        grabStartX = 0f
+        grabStartY = 0f
+        prevPalmX = null
+        prevPalmY = null
+        prevTimeMs = 0L
+        emaVx = 0f
+        emaVy = 0f
+        hasVelocitySample = false
+    }
 
     fun processLandmarks(landmarks: List<LandmarkPoint>, nowMs: Long): GestureAction? {
         if (landmarks.size < 21) return null
@@ -112,7 +149,7 @@ class HandGestureStateMachine(
         val (pose, conf) = when {
             pinchDist < 0.38f -> AndroidGesturePose.PINCH to minOf(0.99f, 1f - pinchDist / 0.5f)
             avgCurl < 1.38f -> AndroidGesturePose.GRAB_FIST to minOf(0.98f, 1.5f - avgCurl * 0.4f)
-            avgCurl > 1.75f -> AndroidGesturePose.OPEN_PALM to 0.92f
+            avgCurl > 1.72f -> AndroidGesturePose.OPEN_PALM to 0.92f
             else -> AndroidGesturePose.NONE to 0f
         }
 
@@ -166,6 +203,10 @@ class HandGestureStateMachine(
     }
 
     companion object {
+        fun mirrorFrontCameraX(normalizedX: Float, isFrontCamera: Boolean): Float {
+            return if (isFrontCamera) 1f - normalizedX else normalizedX
+        }
+
         fun mapDirectionAngleToSector(angleDeg: Double): GestureSector {
             return when {
                 angleDeg < -125.0 || angleDeg > 125.0 -> GestureSector.LEFT
@@ -174,10 +215,14 @@ class HandGestureStateMachine(
             }
         }
 
+        /**
+         * Resolves target device strictly from calibrated directional sector OR explicitly locked peer.
+         * Never selects an arbitrary first peer when uncertain.
+         */
         fun resolveGestureTarget(
             angleDeg: Double,
             sectorAssignments: Map<GestureSector, String>,
-            fallbackDeviceId: String?
+            explicitManualDeviceId: String?
         ): ResolvedGestureTarget {
             val sector = mapDirectionAngleToSector(angleDeg)
             val calibrated = sectorAssignments[sector]
@@ -189,92 +234,203 @@ class HandGestureStateMachine(
                     reason = "Matched calibrated $sector sector"
                 )
             }
+            if (!explicitManualDeviceId.isNullOrBlank()) {
+                return ResolvedGestureTarget(
+                    deviceId = explicitManualDeviceId,
+                    sector = sector,
+                    usedFallback = true,
+                    reason = "Fallback Target Lock (Manual Selection)"
+                )
+            }
             return ResolvedGestureTarget(
-                deviceId = fallbackDeviceId,
+                deviceId = null,
                 sector = sector,
-                usedFallback = true,
-                reason = if (fallbackDeviceId != null) {
-                    "Fallback Target Lock (Manual Selection)"
-                } else {
-                    "No calibrated sector or manual target selected"
-                }
+                usedFallback = false,
+                reason = "No calibrated sector or manually selected target"
             )
         }
     }
 }
 
 /**
- * Live CameraX ImageAnalysis.Analyzer backed by MediaPipe HandLandmarker (hand_landmarker.task).
- * Runs entirely on-device without uploading camera frames anywhere.
+ * Lazily initializes and caches a single MediaPipe HandLandmarker instance on a background executor
+ * so Gesture mode preview opens immediately and repeated toggles never reload the 7.8 MB model.
+ */
+class MediaPipeGestureModelHolder(private val appContext: Context) {
+    private val _state = MutableStateFlow<GestureModelState>(GestureModelState.Idle)
+    val state: StateFlow<GestureModelState> = _state
+
+    @Volatile
+    var landmarker: HandLandmarker? = null
+        private set
+
+    @Volatile
+    var initDurationMs: Long = 0L
+        private set
+
+    private val isLoading = AtomicBoolean(false)
+
+    fun ensureLoadedAsync(executor: ExecutorService) {
+        if (landmarker != null) {
+            if (_state.value !is GestureModelState.Ready) {
+                _state.value = GestureModelState.Ready(initDurationMs)
+            }
+            return
+        }
+        if (!isLoading.compareAndSet(false, true)) return
+
+        _state.value = GestureModelState.Loading
+        executor.execute {
+            val startMs = SystemClock.elapsedRealtime()
+            val result = runCatching {
+                val baseOptions = BaseOptions.builder()
+                    .setModelAssetPath("hand_landmarker.task")
+                    .build()
+                val options = HandLandmarker.HandLandmarkerOptions.builder()
+                    .setBaseOptions(baseOptions)
+                    .setNumHands(1)
+                    .setMinHandDetectionConfidence(0.55f)
+                    .setMinHandPresenceConfidence(0.55f)
+                    .setMinTrackingConfidence(0.55f)
+                    .setRunningMode(RunningMode.VIDEO)
+                    .build()
+                HandLandmarker.createFromOptions(appContext, options)
+            }
+            isLoading.set(false)
+            result.onSuccess { detector ->
+                initDurationMs = SystemClock.elapsedRealtime() - startMs
+                landmarker = detector
+                _state.value = GestureModelState.Ready(initDurationMs)
+            }.onFailure { err ->
+                _state.value = GestureModelState.Error(
+                    err.message ?: "Unable to initialize MediaPipe hand_landmarker.task"
+                )
+            }
+        }
+    }
+
+    fun release() {
+        runCatching { landmarker?.close() }
+        landmarker = null
+        isLoading.set(false)
+        _state.value = GestureModelState.Idle
+    }
+}
+
+/**
+ * Low-latency CameraX ImageAnalysis.Analyzer:
+ * - Reuses a single RGBA_8888 Bitmap buffer (zero per-frame allocations/JPEG roundtrips)
+ * - Passes rotation degrees via MediaPipe ImageProcessingOptions (zero Bitmap rotation copies)
+ * - Mirrors only normalized landmark X coordinates for front camera (zero Bitmap flip copies)
+ * - Drops frames gracefully while the model is still loading or inference is busy
+ * - Always closes ImageProxy in finally.
  */
 class KShareCameraGestureAnalyzer(
-    context: Context,
+    private val modelHolder: MediaPipeGestureModelHolder,
     private val isFrontCamera: Boolean = true,
     private val onAction: (GestureAction) -> Unit,
+    private val onMetrics: (GesturePerfMetrics) -> Unit = {},
     private val onError: (String) -> Unit = {}
 ) : ImageAnalysis.Analyzer {
 
     private val stateMachine = HandGestureStateMachine()
-    private val landmarker: HandLandmarker? = runCatching {
-        val baseOptions = BaseOptions.builder()
-            .setModelAssetPath("hand_landmarker.task")
-            .build()
-        val options = HandLandmarker.HandLandmarkerOptions.builder()
-            .setBaseOptions(baseOptions)
-            .setNumHands(1)
-            .setMinHandDetectionConfidence(0.6f)
-            .setMinHandPresenceConfidence(0.6f)
-            .setMinTrackingConfidence(0.6f)
-            .setRunningMode(RunningMode.VIDEO)
-            .build()
-        HandLandmarker.createFromOptions(context, options)
-    }.onFailure { err ->
-        onError(err.message ?: "Failed to load MediaPipe hand_landmarker.task asset")
-    }.getOrNull()
+    private var reusableBitmap: Bitmap? = null
+    private val isProcessing = AtomicBoolean(false)
+    private val framesProcessed = AtomicLong(0L)
+    private val framesDropped = AtomicLong(0L)
+    private val totalFrameMs = AtomicLong(0L)
+    private val metricsEmitCounter = AtomicInteger(0)
+
+    fun resetState() {
+        stateMachine.reset()
+    }
 
     override fun analyze(imageProxy: ImageProxy) {
-        val detector = landmarker
-        if (detector == null) {
+        val detector = modelHolder.landmarker
+        if (detector == null || !isProcessing.compareAndSet(false, true)) {
+            framesDropped.incrementAndGet()
             imageProxy.close()
             return
         }
 
+        val frameStartMs = SystemClock.elapsedRealtime()
         try {
-            val bitmap = imageProxy.toBitmap()
-            val matrix = Matrix().apply {
-                postRotate(imageProxy.imageInfo.rotationDegrees.toFloat())
-                if (isFrontCamera) {
-                    postScale(-1f, 1f, bitmap.width / 2f, bitmap.height / 2f)
-                }
+            val bitmap = copyRgbaFrameIntoReusableBitmap(imageProxy)
+            if (bitmap == null) {
+                framesDropped.incrementAndGet()
+                return
             }
-            val rotatedBitmap = Bitmap.createBitmap(
-                bitmap,
-                0,
-                0,
-                bitmap.width,
-                bitmap.height,
-                matrix,
-                true
-            )
-            val mpImage = BitmapImageBuilder(rotatedBitmap).build()
-            val frameTimeMs = SystemClock.uptimeMillis()
-            val result = detector.detectForVideo(mpImage, frameTimeMs)
+
+            val rotationDeg = imageProxy.imageInfo.rotationDegrees
+            val mpImage = BitmapImageBuilder(bitmap).build()
+            val procOptions = ImageProcessingOptions.builder()
+                .setRotationDegrees(rotationDeg)
+                .build()
+            val timestampMs = SystemClock.uptimeMillis()
+            val result = detector.detectForVideo(mpImage, procOptions, timestampMs)
             val firstHand = result.landmarks().firstOrNull()
             if (firstHand != null && firstHand.size >= 21) {
-                val points = firstHand.map { lm -> LandmarkPoint(lm.x(), lm.y(), lm.z()) }
-                val action = stateMachine.processLandmarks(points, frameTimeMs)
+                val points = firstHand.map { lm ->
+                    LandmarkPoint(
+                        x = HandGestureStateMachine.mirrorFrontCameraX(lm.x(), isFrontCamera),
+                        y = lm.y(),
+                        z = lm.z()
+                    )
+                }
+                val action = stateMachine.processLandmarks(points, timestampMs)
                 if (action != null) {
                     onAction(action)
                 }
             }
+
+            val elapsed = SystemClock.elapsedRealtime() - frameStartMs
+            val count = framesProcessed.incrementAndGet()
+            val sum = totalFrameMs.addAndGet(elapsed)
+            if (metricsEmitCounter.incrementAndGet() % 10 == 0) {
+                onMetrics(
+                    GesturePerfMetrics(
+                        modelInitMs = modelHolder.initDurationMs,
+                        framesProcessed = count,
+                        framesDropped = framesDropped.get(),
+                        avgFrameMs = sum.toDouble() / count.toDouble(),
+                        lastFrameMs = elapsed
+                    )
+                )
+            }
         } catch (err: Exception) {
             onError(err.message ?: "Gesture frame analysis error")
         } finally {
+            isProcessing.set(false)
             imageProxy.close()
         }
     }
 
-    fun close() {
-        runCatching { landmarker?.close() }
+    private fun copyRgbaFrameIntoReusableBitmap(imageProxy: ImageProxy): Bitmap? {
+        val plane = imageProxy.planes.firstOrNull() ?: return null
+        val buffer = plane.buffer
+        val pixelStride = plane.pixelStride
+        val rowStride = plane.rowStride
+        val rowPadding = rowStride - pixelStride * imageProxy.width
+        val targetWidth = imageProxy.width + if (pixelStride > 0) rowPadding / pixelStride else 0
+        val height = imageProxy.height
+
+        if (targetWidth <= 0 || height <= 0) return null
+        val existing = reusableBitmap
+        val bitmap = if (existing != null && existing.width == targetWidth && existing.height == height) {
+            existing
+        } else {
+            existing?.recycle()
+            Bitmap.createBitmap(targetWidth, height, Bitmap.Config.ARGB_8888).also {
+                reusableBitmap = it
+            }
+        }
+        buffer.rewind()
+        bitmap.copyPixelsFromBuffer(buffer)
+        return bitmap
+    }
+
+    fun releaseBuffers() {
+        reusableBitmap?.recycle()
+        reusableBitmap = null
     }
 }

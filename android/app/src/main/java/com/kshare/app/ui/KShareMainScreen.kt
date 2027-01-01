@@ -44,6 +44,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.kshare.app.data.ClipboardHistoryEntity
 import com.kshare.app.data.RestoredTransferRecord
 import com.kshare.app.discovery.DiscoveredEndpoint
+import com.kshare.app.gesture.GestureModelState
+import com.kshare.app.gesture.GesturePerfMetrics
 import com.kshare.app.gesture.GestureSector
 import com.kshare.app.protocol.DeviceIdentityDescriptor
 import com.kshare.app.transfer.AndroidTransferProgress
@@ -58,6 +60,7 @@ fun KShareMainScreen(
     deviceName: String,
     fingerprint: String,
     keyEpoch: Int,
+    destinationLabel: String,
     endpoints: List<DiscoveredEndpoint>,
     peers: List<DeviceIdentityDescriptor>,
     trustedDevices: List<AndroidTrustedDevice>,
@@ -70,11 +73,15 @@ fun KShareMainScreen(
     pendingPairing: PendingPairingPrompt?,
     gestureActive: Boolean,
     gestureStatus: String,
+    gestureModelState: GestureModelState,
+    gestureMetrics: GesturePerfMetrics,
     statusMessage: String?,
     selectedPeerId: String?,
     sectorTargets: Map<GestureSector, String>,
     onPickFiles: () -> Unit,
     onPickFolder: () -> Unit,
+    onChooseDestination: () -> Unit,
+    onResetDestination: () -> Unit,
     onClearQueue: () -> Unit,
     onToggleGestureCamera: () -> Unit,
     onBindGesturePreview: (PreviewView) -> Unit,
@@ -180,19 +187,59 @@ fun KShareMainScreen(
                                     TextButton(onClick = onClearQueue) { Text("Clear") }
                                 }
                             }
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    "Save destination: $destinationLabel",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFFCBD5E1)
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(onClick = onChooseDestination) {
+                                        Text("Choose Folder", color = Color.White, style = MaterialTheme.typography.labelSmall)
+                                    }
+                                    if (!destinationLabel.startsWith("Internal storage/Download/")) {
+                                        TextButton(onClick = onResetDestination) {
+                                            Text("Use Default", style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
 
                 if (gestureActive) {
                     item {
+                        val modelReadout = when (gestureModelState) {
+                            GestureModelState.Idle -> "Model idle"
+                            GestureModelState.Loading -> "Loading hand model..."
+                            is GestureModelState.Ready -> {
+                                val avg = if (gestureMetrics.framesProcessed > 0) {
+                                    " · avg ${"%.1f".format(gestureMetrics.avgFrameMs)}ms/frame"
+                                } else ""
+                                "Model ready in ${gestureModelState.initDurationMs}ms$avg"
+                            }
+                            is GestureModelState.Error -> "Model error: ${gestureModelState.message}"
+                        }
                         Card(
                             colors = CardDefaults.cardColors(containerColor = surfaceCharcoal),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Text("MediaPipe Gesture Stage — $gestureStatus", style = MaterialTheme.typography.bodySmall, color = Color.White)
-                                if (sectorTargets.isEmpty()) {
+                                Text(
+                                    modelReadout,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = accentCyan
+                                )
+                                if (sectorTargets.isEmpty() && selectedPeerId == null) {
+                                    Text(
+                                        "Target Required: select a device below or assign a calibrated L/U/R sector before throwing.",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color(0xFFFBBF24)
+                                    )
+                                } else if (sectorTargets.isEmpty()) {
                                     Text(
                                         "Fallback Target Lock (Manual Selection): camera coordinates alone do not determine physical device positions.",
                                         style = MaterialTheme.typography.labelSmall,

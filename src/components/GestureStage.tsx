@@ -113,7 +113,10 @@ export const GestureStage: React.FC<GestureStageProps> = ({
               ? `Attached ${selectedFilesRef.current.length} item(s) to hand. Swipe toward a calibrated zone or open palm to send.`
               : 'Grab detected! Select files first to attach them.'
           );
-        } else if (event?.type === 'throw-triggered' || event?.type === 'released') {
+        } else if (event?.type === 'released') {
+          setActiveSector(null);
+          setLastGestureNotice('Release was below throw threshold — swipe toward a calibrated zone or use Send.');
+        } else if (event?.type === 'throw-triggered') {
           const files = selectedFilesRef.current;
           const allPeers = peersRef.current;
           const resolved = resolveGestureTarget(
@@ -131,7 +134,7 @@ export const GestureStage: React.FC<GestureStageProps> = ({
                 ? `Calibrated ${resolved.matchedSector.toUpperCase()} sector`
                 : 'Fallback Target Lock (Manual Selection)';
             setLastGestureNotice(
-              `Dispatched via ${event.type === 'throw-triggered' ? 'directional throw' : 'open-palm release'} · ${targetSummary}`
+              `Dispatched via directional throw · ${targetSummary}`
             );
             onTriggerSendRef.current(resolved.targetIds, true);
             window.setTimeout(() => {
@@ -139,9 +142,9 @@ export const GestureStage: React.FC<GestureStageProps> = ({
               setActiveSector(null);
             }, 850);
           } else if (files.length === 0) {
-            setLastGestureNotice('Release detected, but no files are queued.');
+            setLastGestureNotice('Throw detected, but no files are queued.');
           } else {
-            setLastGestureNotice('Release detected, but no target device is connected.');
+            setLastGestureNotice('Throw detected, but no target device is calibrated or selected.');
           }
         }
       },

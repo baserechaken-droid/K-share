@@ -104,13 +104,20 @@ class NearbyDiscoveryCoordinator(
 
     private val kshareBleUuid = ParcelUuid(UUID.fromString("0000FE9A-0000-1000-8000-00805F9B34FB"))
 
+    /**
+     * Startup permissions for local discovery & notifications ONLY.
+     * CAMERA is intentionally NOT requested here — it is requested lazily when Gesture mode opens.
+     */
     fun requiredRuntimePermissions(): List<String> {
-        val perms = mutableListOf(Manifest.permission.CAMERA)
+        val perms = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms += Manifest.permission.NEARBY_WIFI_DEVICES
             perms += Manifest.permission.POST_NOTIFICATIONS
         } else {
             perms += Manifest.permission.ACCESS_FINE_LOCATION
+        }
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+            perms += Manifest.permission.WRITE_EXTERNAL_STORAGE
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             perms += Manifest.permission.BLUETOOTH_SCAN

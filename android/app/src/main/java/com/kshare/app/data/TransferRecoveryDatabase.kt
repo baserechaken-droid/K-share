@@ -4,12 +4,15 @@ import android.content.Context
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -18,9 +21,14 @@ import java.security.MessageDigest
 
 /**
  * Room persistence for K-SHARE Android transfer recovery manifests, per-file chunk maps,
- * and TTL-expiring encrypted clipboard sync history.
+ * shared-storage publication status, and TTL-expiring encrypted clipboard sync history.
+ *
+ * Schema v2 adds explicit non-destructive migration preserving all existing user records.
  */
-@Entity(tableName = "transfer_manifests")
+@Entity(
+    tableName = "transfer_manifests",
+    indices = [Index(value = ["state"])]
+)
 data class TransferManifestEntity(
     @PrimaryKey val transferId: String,
     val direction: String, // "send" | "receive"
@@ -32,12 +40,19 @@ data class TransferManifestEntity(
     val sessionId: String?,
     val sessionSaltBase64: String?,
     val totalBytes: Long,
-    val state: String, // "awaiting-acceptance" | "transferring" | "verifying" | "paused" | "interrupted" | "completed" | "failed"
+    val state: String, // "awaiting-acceptance" | "transferring" | "verifying" | "publishing" | "paused" | "interrupted" | "completed" | "failed"
     val createdAt: Long,
-    val updatedAt: Long
+    val updatedAt: Long,
+    val destinationUri: String? = null,
+    val destinationLabel: String? = null,
+    val publishState: String = "pending" // "pending" | "verified-temp" | "publishing" | "published" | "publish-failed"
 )
 
-@Entity(tableName = "transfer_files", primaryKeys = ["transferId", "fileId"])
+@Entity(
+    tableName = "transfer_files",
+    primaryKeys = ["transferId", "fileId"],
+    indices = [Index(value = ["transferId"])]
+)
 data class TransferFileEntity(
     val transferId: String,
     val fileId: String,
@@ -50,9 +65,13 @@ data class TransferFileEntity(
     val totalChunks: Int,
     val receivedChunksJson: String, // JSON int array
     val chunkHashesJson: String, // JSON map {"0": "sha256..."}
-    val partFilePath: String,
-    val state: String, // "pending" | "transferring" | "verifying" | "completed" | "corrupted"
-    val updatedAt: Long
+    val partFilePath: String, // Durable path inside context.filesDir/kshare_pending_parts/
+    val state: String, // "pending" | "transferring" | "verifying" | "publishing" | "completed" | "corrupted" | "publish-failed"
+    val updatedAt: Long,
+    val publishedUri: String? = null,
+    val publishedDisplayName: String? = null,
+    val publishError: String? = null,
+    val tempStorageKind: String = "files" // "files" (durable)
 )
 
 @Entity(tableName = "clipboard_history")
@@ -89,6 +108,14 @@ interface TransferRecoveryDao {
     @Query("UPDATE transfer_manifests SET state = :state, updatedAt = :updatedAt WHERE transferId = :transferId")
     suspend fun updateManifestState(transferId: String, state: String, updatedAt: Long = System.currentTimeMillis())
 
+    @Query("UPDATE transfer_manifests SET state = :state, publishState = :publishState, updatedAt = :updatedAt WHERE transferId = :transferId")
+    suspend fun updateManifestPublishState(
+        transferId: String,
+        state: String,
+        publishState: String,
+        updatedAt: Long = System.currentTimeMillis()
+    )
+
     @Query("UPDATE transfer_files SET receivedChunksJson = :receivedChunksJson, chunkHashesJson = :chunkHashesJson, state = :state, updatedAt = :updatedAt WHERE transferId = :transferId AND fileId = :fileId")
     suspend fun updateFileProgress(
         transferId: String,
@@ -96,6 +123,23 @@ interface TransferRecoveryDao {
         receivedChunksJson: String,
         chunkHashesJson: String,
         state: String,
+        updatedAt: Long = System.currentTimeMillis()
+    )
+
+    @Query("UPDATE transfer_files SET publishedUri = :publishedUri, publishedDisplayName = :publishedDisplayName, publishError = NULL, state = 'completed', updatedAt = :updatedAt WHERE transferId = :transferId AND fileId = :fileId")
+    suspend fun markFilePublished(
+        transferId: String,
+        fileId: String,
+        publishedUri: String,
+        publishedDisplayName: String,
+        updatedAt: Long = System.currentTimeMillis()
+    )
+
+    @Query("UPDATE transfer_files SET publishError = :error, state = 'publish-failed', updatedAt = :updatedAt WHERE transferId = :transferId AND fileId = :fileId")
+    suspend fun markFilePublishFailed(
+        transferId: String,
+        fileId: String,
+        error: String,
         updatedAt: Long = System.currentTimeMillis()
     )
 
@@ -127,8 +171,8 @@ interface ClipboardHistoryDao {
         TransferFileEntity::class,
         ClipboardHistoryEntity::class
     ],
-    version = 1,
-    exportSchema = false
+    version = 2,
+    exportSchema = true
 )
 abstract class KShareDatabase : RoomDatabase() {
     abstract fun transferRecoveryDao(): TransferRecoveryDao
@@ -138,13 +182,36 @@ abstract class KShareDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: KShareDatabase? = null
 
+        val MIGRATION_1_2_SQL = listOf(
+            "ALTER TABLE transfer_manifests ADD COLUMN destinationUri TEXT",
+            "ALTER TABLE transfer_manifests ADD COLUMN destinationLabel TEXT",
+            "ALTER TABLE transfer_manifests ADD COLUMN publishState TEXT NOT NULL DEFAULT 'pending'",
+            "ALTER TABLE transfer_files ADD COLUMN publishedUri TEXT",
+            "ALTER TABLE transfer_files ADD COLUMN publishedDisplayName TEXT",
+            "ALTER TABLE transfer_files ADD COLUMN publishError TEXT",
+            "ALTER TABLE transfer_files ADD COLUMN tempStorageKind TEXT NOT NULL DEFAULT 'files'",
+            "CREATE INDEX IF NOT EXISTS index_transfer_manifests_state ON transfer_manifests (state)",
+            "CREATE INDEX IF NOT EXISTS index_transfer_files_transferId ON transfer_files (transferId)"
+        )
+
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                for (statement in MIGRATION_1_2_SQL) {
+                    db.execSQL(statement)
+                }
+            }
+        }
+
         fun getInstance(context: Context): KShareDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     KShareDatabase::class.java,
                     "kshare_recovery.db"
-                ).fallbackToDestructiveMigration().build().also { INSTANCE = it }
+                )
+                    .addMigrations(MIGRATION_1_2)
+                    .build()
+                    .also { INSTANCE = it }
             }
         }
     }

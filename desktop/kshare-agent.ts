@@ -515,7 +515,7 @@ export async function setSystemClipboardText(text: string): Promise<boolean> {
   return false;
 }
 
-function getUniqueDestPath(desiredPath: string): string {
+export function getUniqueDestPath(desiredPath: string): string {
   if (!fs.existsSync(desiredPath)) return desiredPath;
   const parsed = path.parse(desiredPath);
   let counter = 1;
@@ -525,6 +525,22 @@ function getUniqueDestPath(desiredPath: string): string {
     counter += 1;
   }
   return path.join(parsed.dir, `${parsed.name}-${Date.now()}${parsed.ext}`);
+}
+
+export function hasSufficientDesktopDiskSpace(
+  targetDir: string,
+  requiredBytes: number,
+  safetyMarginBytes = 16 * 1024 * 1024
+): boolean {
+  if (requiredBytes < 0 || safetyMarginBytes < 0) return false;
+  try {
+    const stats = fs.statfsSync(targetDir);
+    const available = stats.bavail * stats.bsize;
+    return available >= requiredBytes + safetyMarginBytes;
+  } catch {
+    // Environments or virtual filesystems without statfs support proceed gracefully.
+    return true;
+  }
 }
 
 export class KShareDesktopAgent {
@@ -1900,6 +1916,11 @@ export class KShareDesktopAgent {
     this.pendingOffers.delete(transferId);
 
     const { senderDeviceId, offer, senderName } = entry;
+    fs.mkdirSync(this.receiveDir, { recursive: true });
+    if (!hasSufficientDesktopDiskSpace(this.receiveDir, offer.totalBytes)) {
+      this.rejectIncomingOffer(transferId, 'storage-full: insufficient disk space in destination folder');
+      return;
+    }
     const sender = this.peersMap.get(senderDeviceId);
     const trusted = this.trustedDevices.get(senderDeviceId);
     const remoteEcdhSpki = trusted?.ecdhPublicKeySpki || sender?.ecdhPublicKeySpki || '';

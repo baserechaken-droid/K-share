@@ -1,5 +1,8 @@
 package com.kshare.app
 
+import com.kshare.app.data.KShareDatabase
+import com.kshare.app.data.TransferFileEntity
+import com.kshare.app.data.TransferRecoveryCodec
 import com.kshare.app.gesture.GestureAction
 import com.kshare.app.gesture.GestureSector
 import com.kshare.app.gesture.HandGestureStateMachine
@@ -15,6 +18,8 @@ import com.kshare.app.protocol.TransportType
 import com.kshare.app.protocol.VisibilityMode
 import com.kshare.app.security.EccSignatureCodec
 import com.kshare.app.security.HkdfSha256
+import com.kshare.app.storage.MediaCollectionTarget
+import com.kshare.app.storage.SharedStorageRules
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -147,7 +152,7 @@ class ProtocolAndTransferTest {
         val calibrated = HandGestureStateMachine.resolveGestureTarget(
             angleDeg = -90.0,
             sectorAssignments = mapOf(GestureSector.UP to "ks-desk-top"),
-            fallbackDeviceId = "ks-manual"
+            explicitManualDeviceId = "ks-manual"
         )
         assertFalse(calibrated.usedFallback)
         assertEquals("ks-desk-top", calibrated.deviceId)
@@ -155,10 +160,18 @@ class ProtocolAndTransferTest {
         val fallback = HandGestureStateMachine.resolveGestureTarget(
             angleDeg = 0.0,
             sectorAssignments = mapOf(GestureSector.LEFT to "ks-desk-left"),
-            fallbackDeviceId = "ks-manual"
+            explicitManualDeviceId = "ks-manual"
         )
         assertTrue(fallback.usedFallback)
         assertEquals("ks-manual", fallback.deviceId)
+
+        val unselected = HandGestureStateMachine.resolveGestureTarget(
+            angleDeg = 0.0,
+            sectorAssignments = emptyMap(),
+            explicitManualDeviceId = null
+        )
+        assertNull(unselected.deviceId)
+        assertFalse(unselected.usedFallback)
     }
 
     @Test
@@ -236,5 +249,127 @@ class ProtocolAndTransferTest {
             return (hexPrefix.toLong(16) % 1_000_000L).toString().padStart(6, '0')
         }
         assertEquals(sas("aaa", "bbb", "n1", "n2"), sas("bbb", "aaa", "n2", "n1"))
+    }
+
+    @Test
+    fun sharedStorageRulesResolveCollisionsHierarchyCollectionsAndSpace() {
+        assertEquals(
+            "report (2).pdf",
+            SharedStorageRules.resolveUniqueFileName(
+                "report.pdf",
+                setOf("report.pdf", "Report (1).pdf")
+            )
+        )
+        assertEquals(
+            "archive",
+            SharedStorageRules.resolveUniqueFileName("archive", setOf("other.zip"))
+        )
+        assertEquals(
+            "archive (1)",
+            SharedStorageRules.resolveUniqueFileName("archive", setOf("archive"))
+        )
+        assertEquals(
+            listOf("Photos", "2026", "img_01.jpg"),
+            SharedStorageRules.sanitizeHierarchySegments("../../Photos\\2026/img:01.jpg")
+        )
+        assertEquals(
+            MediaCollectionTarget.IMAGES,
+            SharedStorageRules.selectMediaCollection("image/jpeg", preserveNestedFolder = false)
+        )
+        assertEquals(
+            MediaCollectionTarget.VIDEO,
+            SharedStorageRules.selectMediaCollection("video/mp4", preserveNestedFolder = false)
+        )
+        assertEquals(
+            MediaCollectionTarget.AUDIO,
+            SharedStorageRules.selectMediaCollection("audio/mpeg", preserveNestedFolder = false)
+        )
+        assertEquals(
+            MediaCollectionTarget.DOWNLOADS,
+            SharedStorageRules.selectMediaCollection("image/jpeg", preserveNestedFolder = true)
+        )
+        assertEquals(
+            MediaCollectionTarget.DOWNLOADS,
+            SharedStorageRules.selectMediaCollection("application/vnd.android.package-archive", preserveNestedFolder = false)
+        )
+        assertTrue(SharedStorageRules.hasSufficientSpace(availableBytes = 100L * 1024 * 1024, requiredBytes = 50L * 1024 * 1024))
+        assertFalse(SharedStorageRules.hasSufficientSpace(availableBytes = 20L * 1024 * 1024, requiredBytes = 10L * 1024 * 1024))
+        // Overflow safety check
+        assertFalse(SharedStorageRules.hasSufficientSpace(availableBytes = 100L * 1024 * 1024, requiredBytes = Long.MAX_VALUE))
+    }
+
+    @Test
+    fun roomMigration1To2IsNonDestructiveAndIncludesPublicationColumns() {
+        val sql = KShareDatabase.MIGRATION_1_2_SQL
+        assertTrue(sql.none { it.contains("DROP TABLE", ignoreCase = true) })
+        assertTrue(sql.none { it.contains("DELETE FROM", ignoreCase = true) })
+        assertTrue(sql.any { it.contains("destinationUri") })
+        assertTrue(sql.any { it.contains("publishState") })
+        assertTrue(sql.any { it.contains("publishedUri") })
+        assertTrue(sql.any { it.contains("publishedDisplayName") })
+        assertTrue(sql.any { it.contains("tempStorageKind") })
+    }
+
+    @Test
+    fun revalidatePartFileKeepsVerifiedChunksPrunesCorruptedAndRejectsInvalidMetadata() {
+        val tempFile = java.io.File.createTempFile("kshare-recovery-", ".kshare.part")
+        try {
+            val chunk0 = ByteArray(1024) { (it % 251).toByte() }
+            val chunk1 = ByteArray(1024) { ((it * 7) % 251).toByte() }
+            val goodHash0 = MessageDigest.getInstance("SHA-256").digest(chunk0).joinToString("") { "%02x".format(it) }
+            val badHash1 = "0".repeat(64)
+            tempFile.writeBytes(chunk0 + chunk1)
+
+            val entity = TransferFileEntity(
+                key = "tx1:f1",
+                transferId = "tx1",
+                fileId = "f1",
+                name = "movie.bin",
+                relativePath = "movie.bin",
+                mimeType = "application/octet-stream",
+                expectedSize = 2048L,
+                expectedSha256 = "streaming",
+                chunkSize = 1024,
+                totalChunks = 2,
+                partFilePath = tempFile.absolutePath,
+                receivedChunksJson = TransferRecoveryCodec.encodeChunkSet(setOf(0, 1)),
+                chunkHashesJson = TransferRecoveryCodec.encodeChunkHashes(mapOf(0 to goodHash0, 1 to badHash1)),
+                verified = false
+            )
+            val (verified, missing) = TransferRecoveryCodec.revalidatePartFile(entity)
+            assertEquals(setOf(0), verified)
+            assertEquals(listOf(1), missing)
+
+            // Invalid metadata (zero chunkSize) MUST return empty verified + empty missing
+            val invalid = entity.copy(chunkSize = 0)
+            val (invVerified, invMissing) = TransferRecoveryCodec.revalidatePartFile(invalid)
+            assertTrue(invVerified.isEmpty())
+            assertTrue(invMissing.isEmpty())
+        } finally {
+            tempFile.delete()
+        }
+    }
+
+    @Test
+    fun gestureMirroringResetAndClassificationLatencyStayFast() {
+        assertEquals(0.25f, HandGestureStateMachine.mirrorFrontCameraX(0.75f, true), 0.0001f)
+        assertEquals(0.75f, HandGestureStateMachine.mirrorFrontCameraX(0.75f, false), 0.0001f)
+
+        val sm = HandGestureStateMachine()
+        val sampleHand = List(21) { idx ->
+            when (idx) {
+                0 -> LandmarkPoint(0.5f, 0.8f, 0f)
+                4 -> LandmarkPoint(0.32f, 0.6f, 0f)
+                8, 12, 16, 20 -> LandmarkPoint(0.52f, 0.2f, 0f)
+                else -> LandmarkPoint(0.52f, 0.55f, 0f)
+            }
+        }
+        val startNs = System.nanoTime()
+        repeat(1000) { i ->
+            sm.processLandmarks(sampleHand, i * 16L)
+            if (i % 100 == 0) sm.reset()
+        }
+        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0
+        assertTrue("Expected 1000 landmark classifications under 200ms, got ${elapsedMs}ms", elapsedMs < 200.0)
     }
 }
