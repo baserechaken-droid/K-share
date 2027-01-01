@@ -53,6 +53,7 @@ sealed class GestureModelState {
 
 data class GesturePerfMetrics(
     val modelInitMs: Long = 0L,
+    val cameraStartupMs: Long = 0L,
     val framesProcessed: Long = 0L,
     val framesDropped: Long = 0L,
     val avgFrameMs: Double = 0.0,
@@ -328,6 +329,7 @@ class MediaPipeGestureModelHolder(private val appContext: Context) {
 class KShareCameraGestureAnalyzer(
     private val modelHolder: MediaPipeGestureModelHolder,
     private val isFrontCamera: Boolean = true,
+    private val activationElapsedMs: Long = SystemClock.elapsedRealtime(),
     private val onAction: (GestureAction) -> Unit,
     private val onMetrics: (GesturePerfMetrics) -> Unit = {},
     private val onError: (String) -> Unit = {}
@@ -339,6 +341,8 @@ class KShareCameraGestureAnalyzer(
     private val framesProcessed = AtomicLong(0L)
     private val framesDropped = AtomicLong(0L)
     private val totalFrameMs = AtomicLong(0L)
+    private val cameraStartupMs = AtomicLong(0L)
+    private val lastTimestampMs = AtomicLong(0L)
     private val metricsEmitCounter = AtomicInteger(0)
 
     fun resetState() {
@@ -346,6 +350,10 @@ class KShareCameraGestureAnalyzer(
     }
 
     override fun analyze(imageProxy: ImageProxy) {
+        if (cameraStartupMs.get() == 0L) {
+            val startup = maxOf(0L, SystemClock.elapsedRealtime() - activationElapsedMs)
+            cameraStartupMs.compareAndSet(0L, startup)
+        }
         val detector = modelHolder.landmarker
         if (detector == null || !isProcessing.compareAndSet(false, true)) {
             framesDropped.incrementAndGet()
@@ -366,7 +374,10 @@ class KShareCameraGestureAnalyzer(
             val procOptions = ImageProcessingOptions.builder()
                 .setRotationDegrees(rotationDeg)
                 .build()
-            val timestampMs = SystemClock.uptimeMillis()
+            val nowUptime = SystemClock.uptimeMillis()
+            val timestampMs = lastTimestampMs.updateAndGet { prev ->
+                if (nowUptime > prev) nowUptime else prev + 1L
+            }
             val result = detector.detectForVideo(mpImage, procOptions, timestampMs)
             val firstHand = result.landmarks().firstOrNull()
             if (firstHand != null && firstHand.size >= 21) {
@@ -386,10 +397,11 @@ class KShareCameraGestureAnalyzer(
             val elapsed = SystemClock.elapsedRealtime() - frameStartMs
             val count = framesProcessed.incrementAndGet()
             val sum = totalFrameMs.addAndGet(elapsed)
-            if (metricsEmitCounter.incrementAndGet() % 10 == 0) {
+            if (count == 1L || metricsEmitCounter.incrementAndGet() % 10 == 0) {
                 onMetrics(
                     GesturePerfMetrics(
                         modelInitMs = modelHolder.initDurationMs,
+                        cameraStartupMs = cameraStartupMs.get(),
                         framesProcessed = count,
                         framesDropped = framesDropped.get(),
                         avgFrameMs = sum.toDouble() / count.toDouble(),

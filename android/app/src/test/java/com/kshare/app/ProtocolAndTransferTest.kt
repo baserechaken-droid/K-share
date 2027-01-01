@@ -321,30 +321,59 @@ class ProtocolAndTransferTest {
             tempFile.writeBytes(chunk0 + chunk1)
 
             val entity = TransferFileEntity(
-                key = "tx1:f1",
                 transferId = "tx1",
                 fileId = "f1",
                 name = "movie.bin",
                 relativePath = "movie.bin",
-                mimeType = "application/octet-stream",
                 expectedSize = 2048L,
                 expectedSha256 = "streaming",
+                mimeType = "application/octet-stream",
                 chunkSize = 1024,
                 totalChunks = 2,
-                partFilePath = tempFile.absolutePath,
                 receivedChunksJson = TransferRecoveryCodec.encodeChunkSet(setOf(0, 1)),
                 chunkHashesJson = TransferRecoveryCodec.encodeChunkHashes(mapOf(0 to goodHash0, 1 to badHash1)),
-                verified = false
+                partFilePath = tempFile.absolutePath,
+                state = "transferring",
+                updatedAt = 1000L
             )
             val (verified, missing) = TransferRecoveryCodec.revalidatePartFile(entity)
             assertEquals(setOf(0), verified)
             assertEquals(listOf(1), missing)
+
+            // All-chunks-valid check (simulates publish-failed recovery with zero re-download needed)
+            val goodHash1 = MessageDigest.getInstance("SHA-256").digest(chunk1).joinToString("") { "%02x".format(it) }
+            val completeEntity = entity.copy(
+                chunkHashesJson = TransferRecoveryCodec.encodeChunkHashes(mapOf(0 to goodHash0, 1 to goodHash1)),
+                state = "publish-failed"
+            )
+            val (allVerified, noneMissing) = TransferRecoveryCodec.revalidatePartFile(completeEntity)
+            assertEquals(setOf(0, 1), allVerified)
+            assertTrue(noneMissing.isEmpty())
 
             // Invalid metadata (zero chunkSize) MUST return empty verified + empty missing
             val invalid = entity.copy(chunkSize = 0)
             val (invVerified, invMissing) = TransferRecoveryCodec.revalidatePartFile(invalid)
             assertTrue(invVerified.isEmpty())
             assertTrue(invMissing.isEmpty())
+
+            // 0-byte empty file revalidation succeeds without crashing
+            val emptyFile = java.io.File.createTempFile("kshare-empty-", ".kshare.part")
+            try {
+                val emptyHash = MessageDigest.getInstance("SHA-256").digest(ByteArray(0)).joinToString("") { "%02x".format(it) }
+                val emptyEntity = entity.copy(
+                    fileId = "f-empty",
+                    expectedSize = 0L,
+                    totalChunks = 1,
+                    partFilePath = emptyFile.absolutePath,
+                    receivedChunksJson = TransferRecoveryCodec.encodeChunkSet(setOf(0)),
+                    chunkHashesJson = TransferRecoveryCodec.encodeChunkHashes(mapOf(0 to emptyHash))
+                )
+                val (ev, em) = TransferRecoveryCodec.revalidatePartFile(emptyEntity)
+                assertEquals(setOf(0), ev)
+                assertTrue(em.isEmpty())
+            } finally {
+                emptyFile.delete()
+            }
         } finally {
             tempFile.delete()
         }

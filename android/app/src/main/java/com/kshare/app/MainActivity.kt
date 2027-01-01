@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Size
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -35,6 +36,7 @@ import com.kshare.app.transfer.SelectedUploadItem
 import com.kshare.app.ui.KShareMainScreen
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Entry Activity orchestrating Android file/folder pickers, OS Share Sheet Intents,
@@ -50,6 +52,9 @@ class MainActivity : ComponentActivity() {
     private val cameraExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val modelLoaderExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private var gestureAnalyzer: KShareCameraGestureAnalyzer? = null
+    private val gestureSessionGen = AtomicInteger(0)
+    @Volatile
+    private var gestureActivationStartMs: Long = 0L
 
     private val queuedItemsState = mutableStateOf<List<SelectedUploadItem>>(emptyList())
     private val sharedTextState = mutableStateOf<String?>(null)
@@ -221,6 +226,7 @@ class MainActivity : ComponentActivity() {
                     }
                 },
                 onResumeTransfer = { transferId -> transferEngine.resumeInterruptedTransfer(transferId) },
+                onRetryPublish = { transferId -> transferEngine.retryPublishTransfer(transferId) },
                 onSendClipboardText = { targetId, text, allowSensitive ->
                     val type = if (text.trim().startsWith("http://") || text.trim().startsWith("https://")) {
                         "text/uri-list"
@@ -241,6 +247,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun activateGestureMode() {
+        gestureSessionGen.incrementAndGet()
+        gestureActivationStartMs = SystemClock.elapsedRealtime()
         gestureCameraActiveState.value = true
         gestureStatusState.value = when (val s = modelHolder.state.value) {
             is GestureModelState.Ready -> "Model ready (${s.initDurationMs}ms) — pinch or grab to start"
@@ -252,6 +260,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun deactivateGestureMode() {
+        gestureSessionGen.incrementAndGet()
         gestureCameraActiveState.value = false
         gestureStatusState.value = "Idle"
         gestureAnalyzer?.resetState()
@@ -290,9 +299,10 @@ class MainActivity : ComponentActivity() {
 
     private fun bindCameraXGesture(previewView: PreviewView) {
         if (!gestureCameraActiveState.value) return
+        val bindGen = gestureSessionGen.get()
         val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
         cameraProviderFuture.addListener({
-            if (!gestureCameraActiveState.value) return@addListener
+            if (!gestureCameraActiveState.value || gestureSessionGen.get() != bindGen) return@addListener
             val cameraProvider = cameraProviderFuture.get()
             val preview = Preview.Builder().build().also {
                 it.surfaceProvider = previewView.surfaceProvider
@@ -302,6 +312,7 @@ class MainActivity : ComponentActivity() {
             val analyzer = KShareCameraGestureAnalyzer(
                 modelHolder = modelHolder,
                 isFrontCamera = true,
+                activationElapsedMs = gestureActivationStartMs,
                 onAction = { action ->
                     runOnUiThread {
                         when (action) {

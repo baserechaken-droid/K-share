@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Environment
 import android.os.StatFs
 import android.provider.MediaStore
+import androidx.annotation.RequiresApi
 import androidx.documentfile.provider.DocumentFile
 import com.kshare.app.protocol.ProtocolCanonicalizer
 import java.io.File
@@ -166,13 +167,6 @@ class SharedStoragePublisher(private val context: Context) {
             "Source temp file size mismatch (${verifiedTempFile.length()} != $expectedSize)"
         }
 
-        val availableBytes = getAvailableBytesForSharedStorage()
-        if (!SharedStorageRules.hasSufficientSpace(availableBytes, expectedSize)) {
-            throw InsufficientStorageException(
-                "Insufficient storage space: need ${expectedSize / (1024 * 1024)} MB (+16 MB margin), available ${availableBytes / (1024 * 1024)} MB"
-            )
-        }
-
         val segments = SharedStorageRules.sanitizeHierarchySegments(relativePath)
         val fileName = segments.last()
         val nestedFolders = if (segments.size > 1) segments.dropLast(1) else emptyList()
@@ -188,6 +182,15 @@ class SharedStoragePublisher(private val context: Context) {
                 mimeType = safeMime,
                 expectedSize = expectedSize,
                 expectedSha256Hex = expectedSha256Hex
+            )
+        }
+
+        // Strict StatFs space guard for default internal public Downloads/media storage.
+        // External SAF volumes (SD card / USB OTG) enforce their own capacity directly during stream write.
+        val availableBytes = getAvailableBytesForSharedStorage()
+        if (!SharedStorageRules.hasSufficientSpace(availableBytes, expectedSize)) {
+            throw InsufficientStorageException(
+                "Insufficient storage space: need ${expectedSize / (1024 * 1024)} MB (+16 MB margin), available ${availableBytes / (1024 * 1024)} MB"
             )
         }
 
@@ -242,10 +245,11 @@ class SharedStoragePublisher(private val context: Context) {
             throw err
         }
 
+        val actualDisplayName = created.name ?: uniqueName
         val relFolder = nestedFolders.joinToString("/")
         return PublishedFileResult(
             uri = created.uri.toString(),
-            displayName = uniqueName,
+            displayName = actualDisplayName,
             relativeFolder = relFolder,
             bytesWritten = written,
             collection = SharedStorageRules.selectMediaCollection(mimeType, nestedFolders.isNotEmpty()),
@@ -253,6 +257,7 @@ class SharedStoragePublisher(private val context: Context) {
         )
     }
 
+    @RequiresApi(Build.VERSION_CODES.Q)
     private fun publishViaMediaStore(
         sourceFile: File,
         nestedFolders: List<String>,

@@ -1,5 +1,6 @@
 package com.kshare.app.transfer
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,10 +8,12 @@ import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.kshare.app.data.KShareDatabase
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -100,7 +103,11 @@ class TransferForegroundService : Service() {
                 .build()
         }
 
+        @Volatile
+        private var isRunning: Boolean = false
+
         fun startOrUpdate(context: Context, title: String, detail: String, progress: Int) {
+            isRunning = true
             val intent = Intent(context, TransferForegroundService::class.java).apply {
                 action = ACTION_UPDATE
                 putExtra(EXTRA_TITLE, title)
@@ -113,24 +120,29 @@ class TransferForegroundService : Service() {
                 } else {
                     context.startService(intent)
                 }
-            }
+            }.onFailure { isRunning = false }
         }
 
         fun stop(context: Context) {
+            if (!isRunning) return
+            isRunning = false
             runCatching {
-                context.startService(
-                    Intent(context, TransferForegroundService::class.java).apply { action = ACTION_STOP }
-                )
+                context.stopService(Intent(context, TransferForegroundService::class.java))
             }
         }
 
         fun notifyInterruptedAfterBoot(context: Context, count: Int) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                return
+            }
             ensureChannel(context)
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             val n = NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
                 .setContentTitle("K-SHARE: $count interrupted transfer(s)")
-                .setContentText("Open K-SHARE to resume verified chunks without starting over.")
+                .setContentText("Open K-SHARE to resume verified chunks or retry saving.")
                 .setAutoCancel(true)
                 .build()
             nm.notify(NOTIFICATION_ID + 1, n)

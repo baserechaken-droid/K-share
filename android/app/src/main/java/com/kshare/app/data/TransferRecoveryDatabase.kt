@@ -318,11 +318,13 @@ object TransferRecoveryCodec {
                 val verifiedMap = mutableMapOf<String, Set<Int>>()
                 val missingMap = mutableMapOf<String, List<Int>>()
                 var metadataValid = true
+                var allFilesCompleteOnDisk = true
                 var reason: String? = null
 
                 for (f in files) {
                     if (f.chunkSize <= 0 || f.totalChunks <= 0 || f.expectedSize < 0 || f.partFilePath.isBlank()) {
                         metadataValid = false
+                        allFilesCompleteOnDisk = false
                         reason = "Corrupted resume metadata for ${f.name}"
                         dao.updateFileProgress(f.transferId, f.fileId, "[]", "{}", "corrupted")
                         continue
@@ -330,20 +332,31 @@ object TransferRecoveryCodec {
                     val (verified, missing) = revalidatePartFile(f)
                     verifiedMap[f.fileId] = verified
                     missingMap[f.fileId] = missing
+                    val partFile = File(f.partFilePath)
+                    val fileCompleteOnDisk = missing.isEmpty() && partFile.exists() && partFile.length() == f.expectedSize
+                    if (!fileCompleteOnDisk) {
+                        allFilesCompleteOnDisk = false
+                    }
                     val validHashes = decodeChunkHashes(f.chunkHashesJson).filterKeys { it in verified }
+                    val fileState = if (fileCompleteOnDisk) "publish-failed" else "interrupted"
                     dao.updateFileProgress(
                         f.transferId,
                         f.fileId,
                         encodeChunkSet(verified),
                         encodeChunkHashes(validHashes),
-                        "interrupted"
+                        fileState
                     )
                 }
 
-                val newState = if (metadataValid) "interrupted" else "failed"
-                dao.updateManifestState(manifest.transferId, newState)
+                val newState = when {
+                    !metadataValid -> "failed"
+                    allFilesCompleteOnDisk -> "publish-failed"
+                    else -> "interrupted"
+                }
+                val newPublishState = if (allFilesCompleteOnDisk && metadataValid) "publish-failed" else manifest.publishState
+                dao.updateManifestPublishState(manifest.transferId, newState, newPublishState)
                 restored += RestoredTransferRecord(
-                    manifest = manifest.copy(state = newState),
+                    manifest = manifest.copy(state = newState, publishState = newPublishState),
                     files = files,
                     verifiedChunksByFile = verifiedMap,
                     missingChunksByFile = missingMap,

@@ -94,6 +94,7 @@ fun KShareMainScreen(
     onRotateIdentity: () -> Unit,
     onSendToPeer: (String) -> Unit,
     onResumeTransfer: (String) -> Unit,
+    onRetryPublish: (String) -> Unit,
     onSendClipboardText: (targetId: String, text: String, allowSensitive: Boolean) -> Unit,
     onPullSystemClipboard: () -> String?,
     onRespondOffer: (transferId: String, accept: Boolean) -> Unit,
@@ -214,10 +215,13 @@ fun KShareMainScreen(
                             GestureModelState.Idle -> "Model idle"
                             GestureModelState.Loading -> "Loading hand model..."
                             is GestureModelState.Ready -> {
+                                val cam = if (gestureMetrics.cameraStartupMs > 0) {
+                                    " · cam ${gestureMetrics.cameraStartupMs}ms"
+                                } else ""
                                 val avg = if (gestureMetrics.framesProcessed > 0) {
                                     " · avg ${"%.1f".format(gestureMetrics.avgFrameMs)}ms/frame"
                                 } else ""
-                                "Model ready in ${gestureModelState.initDurationMs}ms$avg"
+                                "Model ready in ${gestureModelState.initDurationMs}ms$cam$avg"
                             }
                             is GestureModelState.Error -> "Model error: ${gestureModelState.message}"
                         }
@@ -301,11 +305,19 @@ fun KShareMainScreen(
                                     )
                                 }
                                 if (rec.valid) {
+                                    val readyToRetryPublish = rec.manifest.direction == "receive" &&
+                                        (rec.manifest.publishState == "publish-failed" || missingCount == 0)
                                     Button(
-                                        onClick = { onResumeTransfer(rec.manifest.transferId) },
+                                        onClick = {
+                                            if (readyToRetryPublish) onRetryPublish(rec.manifest.transferId)
+                                            else onResumeTransfer(rec.manifest.transferId)
+                                        },
                                         colors = ButtonDefaults.buttonColors(containerColor = accentCyan)
                                     ) {
-                                        Text("Resume", color = Color(0xFF060B18))
+                                        Text(
+                                            if (readyToRetryPublish) "Retry Save" else "Resume",
+                                            color = Color(0xFF060B18)
+                                        )
                                     }
                                 }
                             }
