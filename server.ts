@@ -268,10 +268,24 @@ async function startServer(): Promise<void> {
   const server = http.createServer(app);
 
   // K-SHARE WebSocket Signaling & Encrypted Chunk Relay (Zero server-side file persistence)
+  // Use noServer + explicit upgrade routing so other WebSocket paths (e.g. Vite HMR) are never aborted with HTTP 400.
   const wss = new WebSocketServer({
-    server,
-    path: '/ws/kshare',
+    noServer: true,
     maxPayload: 8 * 1024 * 1024, // 8 MiB ceiling per frame
+  });
+
+  server.on('upgrade', (request, socket, head) => {
+    try {
+      const host = request.headers.host || 'localhost';
+      const url = new URL(request.url || '/', `http://${host}`);
+      if (url.pathname === '/ws/kshare') {
+        wss.handleUpgrade(request, socket, head, (ws) => {
+          wss.emit('connection', ws, request);
+        });
+      }
+    } catch {
+      socket.destroy();
+    }
   });
 
   wss.on('connection', (socket) => {
@@ -554,7 +568,10 @@ async function startServer(): Promise<void> {
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : { server },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
