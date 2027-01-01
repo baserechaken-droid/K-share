@@ -6,7 +6,10 @@ import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
+  buildCanonicalSigningObject,
+  canonicalJsonStringify,
   DEFAULT_CHUNK_SIZE_BYTES,
+  isValidDeviceIdForFingerprint,
   KSHARE_MIN_SUPPORTED_VERSION,
   KSHARE_PROTOCOL_VERSION,
   negotiateProtocolVersion,
@@ -17,6 +20,41 @@ import {
   type ProtocolEnvelope,
   type ProtocolErrorPayload,
 } from './shared/protocol/kshareProtocol.ts';
+
+function verifyNodeEcdsaSignature(
+  publicKeySpkiBase64: string,
+  envelope: ProtocolEnvelope
+): boolean {
+  if (!envelope.signature || !publicKeySpkiBase64) return false;
+  try {
+    const spkiDer = Buffer.from(publicKeySpkiBase64, 'base64');
+    const pubKey = crypto.createPublicKey({ key: spkiDer, format: 'der', type: 'spki' });
+    const canonical = canonicalJsonStringify(buildCanonicalSigningObject(envelope));
+    const sigBytes = Buffer.from(envelope.signature, 'base64');
+    return crypto.verify(
+      'sha256',
+      Buffer.from(canonical, 'utf8'),
+      { key: pubKey, dsaEncoding: 'ieee-p1363' },
+      sigBytes
+    );
+  } catch {
+    return false;
+  }
+}
+
+function verifyNodeDescriptorIdentity(desc: DeviceIdentityDescriptor): boolean {
+  if (!desc?.deviceId || !desc.publicKeySpki || !desc.ecdhPublicKeySpki || !desc.fingerprint) {
+    return false;
+  }
+  try {
+    const spkiDer = Buffer.from(desc.publicKeySpki, 'base64');
+    const actualFp = crypto.createHash('sha256').update(spkiDer).digest('hex');
+    if (actualFp.toLowerCase() !== desc.fingerprint.toLowerCase()) return false;
+    return isValidDeviceIdForFingerprint(desc.deviceId, actualFp);
+  } catch {
+    return false;
+  }
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
@@ -137,6 +175,10 @@ async function startServer(): Promise<void> {
     });
   });
 
+  app.post('/share-target', (_req, res) => {
+    res.redirect(303, '/?shared=1');
+  });
+
   app.get('/api/protocol/spec', (_req, res) => {
     res.json({
       protocolVersion: KSHARE_PROTOCOL_VERSION,
@@ -247,8 +289,23 @@ async function startServer(): Promise<void> {
 
       if (envelope.type === 'device:register') {
         const desc = envelope.payload as DeviceIdentityDescriptor;
-        if (!desc || !desc.deviceId || !desc.roomId || !desc.publicKeySpki) {
-          sendProtocolError(socket, 'AUTH_FAILED', 'Incomplete device identity descriptor', false);
+        if (!desc || !verifyNodeDescriptorIdentity(desc) || desc.deviceId !== envelope.senderDeviceId) {
+          sendProtocolError(
+            socket,
+            'AUTH_FAILED',
+            'Invalid device identity descriptor or fingerprint binding',
+            false
+          );
+          return;
+        }
+        if (!verifyNodeEcdsaSignature(desc.publicKeySpki, envelope)) {
+          sendProtocolError(
+            socket,
+            'AUTH_FAILED',
+            'Invalid ECDSA signature on device registration',
+            false,
+            desc.deviceId
+          );
           return;
         }
 
@@ -290,8 +347,30 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      if (envelope.senderDeviceId !== registeredDeviceId) {
+        sendProtocolError(
+          socket,
+          'AUTH_FAILED',
+          'Sender deviceId does not match authenticated session',
+          false,
+          registeredDeviceId
+        );
+        return;
+      }
+
       const senderPeer = peers.get(registeredDeviceId);
       if (!senderPeer) return;
+
+      if (!verifyNodeEcdsaSignature(senderPeer.descriptor.publicKeySpki, envelope)) {
+        sendProtocolError(
+          socket,
+          'AUTH_FAILED',
+          'Invalid ECDSA payload signature on protocol envelope',
+          true,
+          registeredDeviceId
+        );
+        return;
+      }
 
       if (!checkRateLimit(senderPeer)) {
         sendProtocolError(

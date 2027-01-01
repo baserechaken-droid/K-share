@@ -1,12 +1,21 @@
 package com.kshare.app.protocol
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.put
 
 object KShareProtocolConstants {
     const val PROTOCOL_VERSION = "1.0.0"
     const val MIN_SUPPORTED_VERSION = "1.0.0"
-    const val DEFAULT_CHUNK_SIZE_BYTES = 64 * 1024
+    const val DEFAULT_CHUNK_SIZE_BYTES = 256 * 1024
     const val NSD_SERVICE_TYPE = "_kshare._tcp."
+    const val REPLAY_WINDOW_MS = 5 * 60 * 1000L
 }
 
 @Serializable
@@ -27,6 +36,11 @@ enum class TransportType {
 @Serializable
 enum class VisibilityMode {
     everyone, `trusted-only`, hidden
+}
+
+@Serializable
+enum class AcceptanceMode {
+    `always-ask`, `auto-trusted`
 }
 
 @Serializable
@@ -72,6 +86,221 @@ data class ProtocolEnvelope<T>(
     val payload: T,
     val signature: String? = null
 )
+
+@Serializable
+data class DeviceListPayload(
+    val devices: List<DeviceIdentityDescriptor>
+)
+
+@Serializable
+data class DeviceDepartedPayload(
+    val deviceId: String
+)
+
+@Serializable
+data class PairRequestPayload(
+    val requester: DeviceIdentityDescriptor,
+    val nonce: String
+)
+
+@Serializable
+data class PairChallengePayload(
+    val responder: DeviceIdentityDescriptor,
+    val nonce: String,
+    val sasCode: String
+)
+
+@Serializable
+data class PairConfirmPayload(
+    val deviceId: String,
+    val fingerprint: String,
+    val sasVerified: Boolean,
+    val sessionExpiresAt: Long
+)
+
+@Serializable
+data class TransferOfferPayload(
+    val transferId: String,
+    val broadcastGroupId: String? = null,
+    val senderName: String,
+    val senderFingerprint: String,
+    val files: List<FileEntryManifest>,
+    val totalBytes: Long,
+    val isFolderBundle: Boolean,
+    val folderName: String? = null,
+    val encryptedWithSessionKey: Boolean,
+    val initiatedByGesture: Boolean,
+    val expiresAt: Long
+)
+
+@Serializable
+data class TransferAcceptPayload(
+    val transferId: String,
+    val accepted: Boolean,
+    val conflictPolicy: String,
+    val preferredTransport: TransportType,
+    val resumeFromChunks: Map<String, List<Int>>? = null
+)
+
+@Serializable
+data class TransferRejectPayload(
+    val transferId: String,
+    val reason: String
+)
+
+@Serializable
+data class TransferChunkPayload(
+    val transferId: String,
+    val fileId: String,
+    val chunkIndex: Int,
+    val totalChunks: Int,
+    val byteOffset: Long,
+    val byteLength: Int,
+    val dataBase64: String,
+    val ivBase64: String? = null,
+    val chunkSha256: String
+)
+
+@Serializable
+data class TransferAckPayload(
+    val transferId: String,
+    val fileId: String,
+    val chunkIndex: Int,
+    val status: String
+)
+
+@Serializable
+data class TransferCompletePayload(
+    val transferId: String,
+    val fileDigests: Map<String, String>? = null
+)
+
+@Serializable
+data class TransferVerifiedPayload(
+    val transferId: String,
+    val fileId: String,
+    val verifiedSha256: String,
+    val integrityValid: Boolean,
+    val bytesReceived: Long
+)
+
+@Serializable
+data class TransferResumeRequestPayload(
+    val transferId: String,
+    val fileId: String,
+    val receivedChunkIndices: List<Int>
+)
+
+@Serializable
+data class ClipboardSyncPayload(
+    val clipId: String,
+    val contentType: String,
+    val text: String? = null,
+    val imageBase64: String? = null,
+    val ivBase64: String? = null,
+    val encrypted: Boolean,
+    val sensitiveAuthorized: Boolean,
+    val expiresAt: Long,
+    val createdAt: Long
+)
+
+@Serializable
+data class ProtocolErrorPayload(
+    val code: String,
+    val message: String,
+    val recoverable: Boolean
+)
+
+val KShareJson = Json {
+    ignoreUnknownKeys = true
+    encodeDefaults = true
+}
+
+object ProtocolCanonicalizer {
+    /**
+     * Produces deterministic sorted-key JSON identical to canonicalJsonStringify() in TypeScript.
+     */
+    fun canonicalize(element: JsonElement): String = when (element) {
+        is JsonObject -> {
+            val entries = element.entries
+                .sortedBy { it.key }
+                .joinToString(",") { (k, v) -> "${JsonPrimitive(k)}:${canonicalize(v)}" }
+            "{$entries}"
+        }
+        is JsonArray -> {
+            element.joinToString(",", prefix = "[", postfix = "]") { canonicalize(it) }
+        }
+        is JsonPrimitive -> element.toString()
+    }
+
+    inline fun <reified T> buildCanonicalSigningBytes(envelope: ProtocolEnvelope<T>): ByteArray {
+        val payloadElem = KShareJson.encodeToJsonElement(envelope.payload)
+        val obj = buildJsonObject {
+            put("protocolVersion", envelope.protocolVersion)
+            put("messageId", envelope.messageId)
+            put("seq", envelope.seq)
+            put("timestamp", envelope.timestamp)
+            put("senderDeviceId", envelope.senderDeviceId)
+            envelope.targetDeviceId?.let { put("targetDeviceId", it) }
+            put("type", envelope.type)
+            put("payload", payloadElem)
+        }
+        return canonicalize(obj).toByteArray(Charsets.UTF_8)
+    }
+
+    fun isValidDeviceIdForFingerprint(deviceId: String, fingerprintHex: String): Boolean {
+        val cleanFp = fingerprintHex.lowercase()
+        if (!Regex("^[a-f0-9]{64}$").matches(cleanFp)) return false
+        val fp8 = cleanFp.take(8)
+        val fp10 = cleanFp.take(10)
+        val fp12 = cleanFp.take(12)
+        if (deviceId == "ks-$fp12" || deviceId.startsWith("ks-$fp12-")) return true
+        if (deviceId == "ks-desk-$fp10" || deviceId == "ks-desk-$fp12") return true
+        if (deviceId == "ks-and-$fp10" || deviceId == "ks-and-$fp12") return true
+        if (deviceId.startsWith("ks-$fp8")) return true
+        return false
+    }
+
+    fun sanitizeRelativePath(rawPath: String): String {
+        val parts = rawPath.replace("\\", "/")
+            .split("/")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it != "." && it != ".." }
+        return if (parts.isEmpty()) "kshare-item-${System.currentTimeMillis()}" else parts.joinToString("/")
+    }
+}
+
+class ReplayProtectionWindow(private val windowMs: Long = KShareProtocolConstants.REPLAY_WINDOW_MS) {
+    private val lastSeqBySender = mutableMapOf<String, Long>()
+    private val seenIds = mutableSetOf<String>()
+
+    @Synchronized
+    fun validate(senderId: String, seq: Long, timestamp: Long, now: Long = System.currentTimeMillis()): Pair<Boolean, String?> {
+        if (kotlin.math.abs(now - timestamp) > windowMs) {
+            return false to "STALE_TIMESTAMP"
+        }
+        val key = "$senderId:$seq"
+        if (seenIds.contains(key)) {
+            return false to "DUPLICATE_MESSAGE"
+        }
+        val prevSeq = lastSeqBySender[senderId]
+        if (prevSeq != null && seq <= prevSeq) {
+            return false to "REPLAY_DETECTED: Non-monotonic sequence number ($seq <= $prevSeq)"
+        }
+        lastSeqBySender[senderId] = seq
+        seenIds.add(key)
+        if (seenIds.size > 10_000) {
+            val iterator = seenIds.iterator()
+            var drop = 5_000
+            while (iterator.hasNext() && drop > 0) {
+                iterator.next()
+                iterator.remove()
+                drop--
+            }
+        }
+        return true to null
+    }
+}
 
 object ProtocolVersionNegotiator {
     fun negotiate(

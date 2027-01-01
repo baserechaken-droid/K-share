@@ -1,46 +1,224 @@
 package com.kshare.app
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.runtime.*
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.core.content.ContextCompat
+import com.kshare.app.discovery.DiscoveredEndpoint
 import com.kshare.app.discovery.NearbyDiscoveryCoordinator
+import com.kshare.app.gesture.GestureAction
+import com.kshare.app.gesture.KShareCameraGestureAnalyzer
+import com.kshare.app.transfer.AdaptiveTransferEngine
+import com.kshare.app.transfer.SelectedUploadItem
 import com.kshare.app.ui.KShareMainScreen
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 /**
- * Entry Activity handling standard launch and incoming OS Share Sheet Intents
- * (single or mixed multiple files, images, videos, PDFs, or text links from any app).
+ * Entry Activity orchestrating Android file/folder pickers, OS Share Sheet Intents,
+ * runtime permissions (BLE, Wi-Fi Direct, Camera, Notifications), NSD/TCP discovery,
+ * CameraX + MediaPipe gesture recognition, and encrypted chunk transfers.
  */
 class MainActivity : ComponentActivity() {
     private lateinit var discoveryCoordinator: NearbyDiscoveryCoordinator
-    private val sharedUrisState = mutableStateOf<List<Uri>>(emptyList())
+    private lateinit var transferEngine: AdaptiveTransferEngine
+    private val cameraExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private var gestureAnalyzer: KShareCameraGestureAnalyzer? = null
+
+    private val queuedItemsState = mutableStateOf<List<SelectedUploadItem>>(emptyList())
     private val sharedTextState = mutableStateOf<String?>(null)
+    private val gestureCameraActiveState = mutableStateOf(false)
+    private val gestureStatusState = mutableStateOf("Idle")
+    private val selectedPeerIdState = mutableStateOf<String?>(null)
+
+    private val permissionsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        discoveryCoordinator.startLocalNsdDiscovery()
+        discoveryCoordinator.startWifiDirectDiscovery()
+        discoveryCoordinator.startLowPowerBleScan()
+        discoveryCoordinator.startBleAdvertisement(transferEngine.getLocalDescriptor().deviceId)
+        if (grants[Manifest.permission.CAMERA] == true && gestureCameraActiveState.value) {
+            gestureStatusState.value = "Camera ready — pinch or close fist to grab"
+        }
+    }
+
+    private val pickMultipleFilesLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            val picked = transferEngine.collectUrisForSend(uris, null)
+            queuedItemsState.value = queuedItemsState.value + picked
+        }
+    }
+
+    private val pickFolderLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            val picked = transferEngine.collectUrisForSend(emptyList(), treeUri)
+            queuedItemsState.value = queuedItemsState.value + picked
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         discoveryCoordinator = NearbyDiscoveryCoordinator(this)
-        discoveryCoordinator.startLocalNsdDiscovery()
+        transferEngine = AdaptiveTransferEngine(this)
+
+        val localTcpPort = transferEngine.startLocalTcpServer()
+        val localDesc = transferEngine.getLocalDescriptor()
+        discoveryCoordinator.registerLocalNsdService(localDesc.deviceName, localTcpPort)
+        permissionsLauncher.launch(discoveryCoordinator.requiredRuntimePermissions().toTypedArray())
+
         handleIncomingShareIntent(intent)
 
         setContent {
             val endpointsMap by discoveryCoordinator.endpoints.collectAsState()
-            val sharedUris by sharedUrisState
+            val protocolPeersMap by transferEngine.peers.collectAsState()
+            val pendingOffer by transferEngine.pendingOffer.collectAsState()
+            val pendingPairing by transferEngine.pendingPairing.collectAsState()
+            val transfersMap by transferEngine.transfers.collectAsState()
+            val statusMsg by transferEngine.statusMessage.collectAsState()
+            val queuedItems by queuedItemsState
+            val gestureActive by gestureCameraActiveState
+            val gestureStatus by gestureStatusState
+            val selectedPeerId by selectedPeerIdState
 
             KShareMainScreen(
-                deviceName = "${Build.MANUFACTURER} ${Build.MODEL}",
+                deviceName = localDesc.deviceName,
+                fingerprint = localDesc.fingerprint,
                 endpoints = endpointsMap.values.toList(),
-                onPickFiles = { /* Launch ActivityResultContracts.OpenMultipleDocuments */ },
-                onToggleGestureCamera = { /* Toggle CameraX HandGestureAnalyzer */ },
-                onSelectEndpoint = { endpoint ->
-                    if (sharedUris.isNotEmpty()) {
-                        // Dispatch queued OS-shared URIs via AdaptiveTransferEngine
+                peers = protocolPeersMap.values.toList(),
+                queuedItems = queuedItems,
+                sharedText = sharedTextState.value,
+                transfers = transfersMap.values.toList(),
+                pendingOffer = pendingOffer,
+                pendingPairing = pendingPairing,
+                gestureActive = gestureActive,
+                gestureStatus = gestureStatus,
+                statusMessage = statusMsg,
+                selectedPeerId = selectedPeerId,
+                onPickFiles = { pickMultipleFilesLauncher.launch(arrayOf("*/*")) },
+                onPickFolder = { pickFolderLauncher.launch(null) },
+                onClearQueue = { queuedItemsState.value = emptyList() },
+                onToggleGestureCamera = {
+                    val hasCam = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+                        PackageManager.PERMISSION_GRANTED
+                    if (!hasCam) {
+                        permissionsLauncher.launch(arrayOf(Manifest.permission.CAMERA))
+                    } else {
+                        gestureCameraActiveState.value = !gestureCameraActiveState.value
+                        if (!gestureCameraActiveState.value) {
+                            gestureStatusState.value = "Idle"
+                        }
                     }
+                },
+                onBindGesturePreview = { previewView -> bindCameraXGesture(previewView) },
+                onConnectCoordinator = { wsUrl, roomId ->
+                    transferEngine.connectCoordinator(wsUrl, roomId, localDesc.deviceName)
+                },
+                onSelectEndpoint = { ep -> handleSelectEndpoint(ep) },
+                onSelectPeer = { peer -> selectedPeerIdState.value = peer.deviceId },
+                onPairPeer = { peer -> transferEngine.initiatePairing(peer) },
+                onSendToPeer = { peerId ->
+                    val items = queuedItemsState.value
+                    if (items.isNotEmpty()) {
+                        transferEngine.sendItems(peerId, items, encryptE2EE = true, byGesture = false)
+                    }
+                },
+                onRespondOffer = { transferId, accept ->
+                    transferEngine.respondToIncomingOffer(transferId, accept)
+                },
+                onConfirmPairing = { peer, matched ->
+                    transferEngine.confirmPairing(peer, matched)
                 }
             )
         }
+    }
+
+    private fun handleSelectEndpoint(ep: DiscoveredEndpoint) {
+        if (ep.p2pDeviceAddress != null) {
+            discoveryCoordinator.connectWifiDirectPeer(ep.p2pDeviceAddress) { connected ->
+                val ip = discoveryCoordinator.wifiDirectGroupOwnerIp.value
+                if (connected && ip != null && ep.port != null) {
+                    transferEngine.connectTcpEndpoint(ep.copy(hostAddress = ip))
+                }
+            }
+        } else if (ep.hostAddress != null && ep.port != null) {
+            transferEngine.connectTcpEndpoint(ep)
+        }
+    }
+
+    private fun bindCameraXGesture(previewView: PreviewView) {
+        if (!gestureCameraActiveState.value) return
+        val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
+        cameraProviderFuture.addListener({
+            val cameraProvider = cameraProviderFuture.get()
+            val preview = Preview.Builder().build().also {
+                it.surfaceProvider = previewView.surfaceProvider
+            }
+
+            gestureAnalyzer?.close()
+            val analyzer = KShareCameraGestureAnalyzer(
+                context = this,
+                isFrontCamera = true,
+                onAction = { action ->
+                    runOnUiThread {
+                        when (action) {
+                            is GestureAction.GrabStarted -> {
+                                gestureStatusState.value = "Grabbed (${action.pose.name}) — release toward target"
+                            }
+                            is GestureAction.ThrowTriggered -> {
+                                gestureStatusState.value = "Throw detected! Dispatching..."
+                                val targetId = selectedPeerIdState.value
+                                    ?: transferEngine.peers.value.keys.firstOrNull()
+                                val items = queuedItemsState.value
+                                if (targetId != null && items.isNotEmpty()) {
+                                    transferEngine.sendItems(targetId, items, encryptE2EE = true, byGesture = true)
+                                }
+                            }
+                            GestureAction.Released -> {
+                                gestureStatusState.value = "Released"
+                            }
+                        }
+                    }
+                },
+                onError = { err ->
+                    runOnUiThread { gestureStatusState.value = "CV notice: $err" }
+                }
+            )
+            gestureAnalyzer = analyzer
+
+            val imageAnalysis = ImageAnalysis.Builder()
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .build()
+                .also { it.setAnalyzer(cameraExecutor, analyzer) }
+
+            runCatching {
+                cameraProvider.unbindAll()
+                cameraProvider.bindToLifecycle(
+                    this,
+                    CameraSelector.DEFAULT_FRONT_CAMERA,
+                    preview,
+                    imageAnalysis
+                )
+            }
+        }, ContextCompat.getMainExecutor(this))
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -59,7 +237,7 @@ class MainActivity : ComponentActivity() {
                     intent.getParcelableExtra(Intent.EXTRA_STREAM)
                 }
                 if (uri != null) {
-                    sharedUrisState.value = listOf(uri)
+                    queuedItemsState.value = queuedItemsState.value + transferEngine.collectUrisForSend(listOf(uri), null)
                 }
                 intent.getStringExtra(Intent.EXTRA_TEXT)?.let {
                     sharedTextState.value = it
@@ -73,7 +251,7 @@ class MainActivity : ComponentActivity() {
                     intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
                 }
                 if (!uris.isNullOrEmpty()) {
-                    sharedUrisState.value = uris
+                    queuedItemsState.value = queuedItemsState.value + transferEngine.collectUrisForSend(uris, null)
                 }
             }
         }
@@ -81,6 +259,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        gestureAnalyzer?.close()
+        cameraExecutor.shutdownNow()
         discoveryCoordinator.stopAll()
+        transferEngine.dispose()
     }
 }

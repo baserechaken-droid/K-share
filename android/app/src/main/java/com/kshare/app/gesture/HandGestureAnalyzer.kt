@@ -1,5 +1,15 @@
 package com.kshare.app.gesture
 
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Matrix
+import android.os.SystemClock
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
+import com.google.mediapipe.framework.image.BitmapImageBuilder
+import com.google.mediapipe.tasks.core.BaseOptions
+import com.google.mediapipe.tasks.vision.core.RunningMode
+import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
 import kotlin.math.atan2
 import kotlin.math.hypot
 
@@ -106,5 +116,81 @@ class HandGestureStateMachine(
             releaseCount = 0
         }
         return null
+    }
+}
+
+/**
+ * Live CameraX ImageAnalysis.Analyzer backed by MediaPipe HandLandmarker (hand_landmarker.task).
+ * Runs entirely on-device without uploading camera frames anywhere.
+ */
+class KShareCameraGestureAnalyzer(
+    context: Context,
+    private val isFrontCamera: Boolean = true,
+    private val onAction: (GestureAction) -> Unit,
+    private val onError: (String) -> Unit = {}
+) : ImageAnalysis.Analyzer {
+
+    private val stateMachine = HandGestureStateMachine()
+    private val landmarker: HandLandmarker? = runCatching {
+        val baseOptions = BaseOptions.builder()
+            .setModelAssetPath("hand_landmarker.task")
+            .build()
+        val options = HandLandmarker.HandLandmarkerOptions.builder()
+            .setBaseOptions(baseOptions)
+            .setNumHands(1)
+            .setMinHandDetectionConfidence(0.6f)
+            .setMinHandPresenceConfidence(0.6f)
+            .setMinTrackingConfidence(0.6f)
+            .setRunningMode(RunningMode.VIDEO)
+            .build()
+        HandLandmarker.createFromOptions(context, options)
+    }.onFailure { err ->
+        onError(err.message ?: "Failed to load MediaPipe hand_landmarker.task asset")
+    }.getOrNull()
+
+    override fun analyze(imageProxy: ImageProxy) {
+        val detector = landmarker
+        if (detector == null) {
+            imageProxy.close()
+            return
+        }
+
+        try {
+            val bitmap = imageProxy.toBitmap()
+            val matrix = Matrix().apply {
+                postRotate(imageProxy.imageInfo.rotationDegrees.toFloat())
+                if (isFrontCamera) {
+                    postScale(-1f, 1f, bitmap.width / 2f, bitmap.height / 2f)
+                }
+            }
+            val rotatedBitmap = Bitmap.createBitmap(
+                bitmap,
+                0,
+                0,
+                bitmap.width,
+                bitmap.height,
+                matrix,
+                true
+            )
+            val mpImage = BitmapImageBuilder(rotatedBitmap).build()
+            val frameTimeMs = SystemClock.uptimeMillis()
+            val result = detector.detectForVideo(mpImage, frameTimeMs)
+            val firstHand = result.landmarks().firstOrNull()
+            if (firstHand != null && firstHand.size >= 21) {
+                val points = firstHand.map { lm -> LandmarkPoint(lm.x(), lm.y(), lm.z()) }
+                val action = stateMachine.processLandmarks(points, frameTimeMs)
+                if (action != null) {
+                    onAction(action)
+                }
+            }
+        } catch (err: Exception) {
+            onError(err.message ?: "Gesture frame analysis error")
+        } finally {
+            imageProxy.close()
+        }
+    }
+
+    fun close() {
+        runCatching { landmarker?.close() }
     }
 }

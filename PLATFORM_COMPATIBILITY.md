@@ -1,16 +1,17 @@
 # K-SHARE Platform Compatibility Matrix
 
-| Capability | Web / PWA (Active Runtime) | Android Reference (`/android`) | Desktop Node Agent (`/desktop`) | iOS / iPadOS (Swift Spec) |
+| Capability | Web / PWA (Active Runtime) | Desktop Agent (`/desktop/kshare-agent.ts`) | Android Native (`/android`) | iOS / iPadOS (Swift Spec) |
 | :--- | :--- | :--- | :--- | :--- |
-| **Discovery** | WebSocket Room + QR Token | NSD (`_kshare._tcp.`), BLE, Wi-Fi Direct | WebSocket Room + LAN (`_kshare._tcp.`) | Bonjour (`NWBrowser`), CoreBluetooth |
-| **Direct P2P** | WebRTC `RTCDataChannel` | Wi-Fi Direct + Local TCP/QUIC | Local TCP + WS Relay | `NWConnection` (QUIC/TLS 1.3) |
-| **Remote Relay** | WSS Encrypted Relay (`AES-256-GCM`) | OkHttp WSS + TLS 1.3 | `ws` WSS Relay | `URLSessionWebSocketTask` |
-| **Gesture Engine** | `@mediapipe/tasks-vision` (WebGL/WASM) | CameraX + MediaPipe Tasks Vision | Optional webcam / Tap & Drag fallback | AVFoundation + Apple Vision Hand Pose |
-| **Folder Transfer** | `webkitdirectory` + `fflate` ZIP | DocumentFile tree + Relative paths | Native `fs` recursive tree | `UIDocumentPickerViewController` + FileManager |
-| **Persistence** | IndexedDB (Keys, Chunks, Vault) | AndroidKeyStore + Room + WorkManager | Local filesystem + JSON state | Keychain / Secure Enclave + SQLite |
+| **Discovery** | WS Room, BroadcastChannel, QR, Custom LAN URL | WS Room, Embedded `--coordinator`, UDP Beacon (`41234`), mDNS/TCP | NSD (`_kshare._tcp.`), BLE Scan/Advertise, Wi-Fi Direct P2P, WS Coordinator | Bonjour (`NWBrowser`), CoreBluetooth |
+| **Direct P2P / Offline** | WebRTC `RTCDataChannel`, Offline Direct P2P QR/Token, Custom LAN Coordinator | Framed Local TCP (`[uint32][json]`), Offline LAN Coordinator (`--coordinator`) | Framed Local TCP (`ServerSocket`), Wi-Fi Direct Group Owner IP, WS LAN | `NWConnection` (QUIC/TLS 1.3) |
+| **Remote Relay** | WSS Encrypted Relay (`AES-256-GCM`) | `ws` / `wss` Coordinator Relay | OkHttp WSS + TLS 1.3 | `URLSessionWebSocketTask` |
+| **Gesture Engine** | `@mediapipe/tasks-vision` (WebGL/WASM) | Keyboard/CLI & Desktop Integration | CameraX + MediaPipe `HandLandmarker` (`hand_landmarker.task`) | AVFoundation + Apple Vision Hand Pose |
+| **Folder Transfer** | `webkitdirectory` + Drag Tree + `fflate` ZIP | Recursive `fs` tree + safe relative paths | SAF `OpenDocumentTree` (`DocumentFile`) tree | `UIDocumentPickerViewController` + FileManager |
+| **Identity & Storage** | IndexedDB + Web Crypto P-256 | `~/.kshare` PEM keys + `.kshare.part` / `.resume.json` | AndroidKeyStore P-256 + `SharedPreferences` + cache parts -> `Downloads/K-SHARE` | Keychain / Secure Enclave + SQLite |
 
 ## Platform Notes & Honest Limitations
 
-- **Web Browser Sandbox**: Browsers cannot emit raw BLE advertisements or create Wi-Fi Direct P2P groups without Web Bluetooth / native wrappers. Web uses WebRTC DataChannels, WebSocket Relay, and QR pairing.
-- **BLE RSSI Distance**: RSSI alone is affected by multipath interference and walls; K-SHARE never claims exact physical distance from BLE signal strength alone.
-- **iOS / macOS Swift Client**: Specified via `PROTOCOL_SPEC.md` using Apple `Network.framework`, `Vision` (`VNDetectHumanHandPoseRequest`), `AVFoundation`, and `CryptoKit` (`P256.Signing` / `P256.KeyAgreement`). Requires Xcode on macOS to compile.
+- **Container Verification Scope**: Web (`npm run lint`, `npm test`, `vite build`) and Node Desktop Agent (`tsx` CLI + automated WebSocket LAN & Local TCP tests) were executed and verified in this Linux environment.
+- **Android Hardware & Toolchain**: `/android` includes the complete Kotlin source, Gradle 8.11.1 wrapper (`gradlew`, `gradle-wrapper.jar`), and `hand_landmarker.task` asset, but JDK/Android SDK are not installed in this Linux container so Android compilation (`./gradlew assembleDebug` / `testDebugUnitTest`) and physical BLE/Wi-Fi Direct hardware tests remain unverified until built on an Android Studio / SDK 35 host.
+- **Web Browser Sandbox**: Browsers cannot emit raw BLE advertisements or form Wi-Fi Direct groups natively; offline browser transfers use same-device `BroadcastChannel`, Serverless Direct P2P WebRTC token exchange, or a local Desktop `--coordinator` URL (`ws://<lan-ip>:3737/ws/kshare`).
+- **iOS / macOS Swift Client**: Defined via `PROTOCOL_SPEC.md` using Apple `Network.framework`, `Vision`, `AVFoundation`, and `CryptoKit` (`P256`). Requires Xcode on macOS to implement and compile.

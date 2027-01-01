@@ -198,7 +198,12 @@ export interface TransferAckPayload {
   transferId: string;
   fileId: string;
   chunkIndex: number;
-  status: 'ok' | 'checksum-mismatch' | 'storage-full';
+  status: 'ok' | 'checksum-mismatch' | 'storage-full' | 'decrypt-error';
+}
+
+export interface TransferCompletePayload {
+  transferId: string;
+  fileDigests?: Record<string, string>;
 }
 
 export interface TransferResumeRequestPayload {
@@ -334,3 +339,79 @@ export class ReplayProtectionWindow {
     this.lastSeqByDevice.delete(`${senderDeviceId}:${sessionScopeKey}`);
   }
 }
+
+/**
+ * Deterministic canonical JSON stringifier (sorted object keys, undefined fields omitted)
+ * so Web Crypto, Node.js, and Android Kotlin produce identical bytes for ECDSA P-256 signatures.
+ */
+export function canonicalJsonStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return '[' + value.map((item) => (item === undefined ? 'null' : canonicalJsonStringify(item))).join(',') + ']';
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj)
+    .filter((k) => obj[k] !== undefined)
+    .sort();
+  return '{' + keys.map((k) => `${JSON.stringify(k)}:${canonicalJsonStringify(obj[k])}`).join(',') + '}';
+}
+
+/**
+ * Constructs the canonical object bound by ECDSA P-256 signatures,
+ * authenticating both routing metadata and complete payload.
+ */
+export function buildCanonicalSigningObject(
+  envelope: Pick<
+    ProtocolEnvelope,
+    'protocolVersion' | 'messageId' | 'seq' | 'timestamp' | 'senderDeviceId' | 'targetDeviceId' | 'type' | 'payload'
+  >
+): Record<string, unknown> {
+  const base: Record<string, unknown> = {
+    protocolVersion: envelope.protocolVersion,
+    messageId: envelope.messageId,
+    seq: envelope.seq,
+    timestamp: envelope.timestamp,
+    senderDeviceId: envelope.senderDeviceId,
+    type: envelope.type,
+    payload: envelope.payload,
+  };
+  if (envelope.targetDeviceId) {
+    base.targetDeviceId = envelope.targetDeviceId;
+  }
+  return base;
+}
+
+/**
+ * Verifies that a deviceId cryptographically binds to its ECDSA public key fingerprint.
+ * Supports primary IDs (`ks-<12hex>`) and tab-scoped browser IDs (`ks-<12hex>-<tab>`).
+ */
+export function isValidDeviceIdForFingerprint(deviceId: string, fingerprint: string): boolean {
+  if (!/^[a-f0-9]{64}$/i.test(fingerprint)) return false;
+  const cleanFp = fingerprint.toLowerCase();
+  const fp10 = cleanFp.slice(0, 10);
+  const fp12 = cleanFp.slice(0, 12);
+  if (deviceId === `ks-${fp12}` || deviceId.startsWith(`ks-${fp12}-`)) return true;
+  if (deviceId === `ks-desk-${fp10}` || deviceId === `ks-desk-${fp12}`) return true;
+  if (deviceId === `ks-and-${fp10}` || deviceId === `ks-and-${fp12}`) return true;
+  return false;
+}
+
+/**
+ * Strips path traversal segments, drive letters, leading slashes, and control characters
+ * so folder hierarchy is preserved safely across Web ZIP exports, Desktop, and Android.
+ */
+export function sanitizeRelativePath(rawPath: string): string {
+  const normalized = rawPath
+    .replace(/\0/g, '')
+    .replace(/[\u0001-\u001f\u007f]/g, '')
+    .replace(/\\/g, '/')
+    .replace(/^[A-Za-z]:/, '');
+  const safeSegments = normalized
+    .split('/')
+    .map((seg) => seg.trim())
+    .filter((seg) => seg.length > 0 && seg !== '.' && seg !== '..');
+  return safeSegments.length > 0 ? safeSegments.join('/') : 'received-file';
+}
+

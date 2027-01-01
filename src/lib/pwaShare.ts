@@ -11,7 +11,12 @@ const SHARED_STORE = 'pendingShares';
 
 export function initPwaServiceWorker(): void {
   if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
-    registerSW({ immediate: true });
+    registerSW({
+      immediate: true,
+      onRegisterError(err) {
+        console.warn('[K-SHARE PWA] Service worker registration failed:', err);
+      },
+    });
   }
 }
 

@@ -7,6 +7,12 @@
  * - Sensitive clipboard content detector (blocks accidental OTP/secret leaks)
  */
 
+import {
+  canonicalJsonStringify,
+  isValidDeviceIdForFingerprint,
+  type DeviceIdentityDescriptor,
+} from '../../shared/protocol/kshareProtocol.ts';
+
 export interface StoredDeviceKeyPair {
   deviceId: string;
   signingPublicKeySpki: string;
@@ -110,7 +116,7 @@ export async function signCanonicalPayload(
     false,
     ['sign']
   );
-  const bytes = new TextEncoder().encode(JSON.stringify(payload));
+  const bytes = new TextEncoder().encode(canonicalJsonStringify(payload));
   const sig = await subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, privateKey, bytes);
   return arrayBufferToBase64(sig);
 }
@@ -121,6 +127,7 @@ export async function verifyCanonicalPayload(
   signatureBase64: string
 ): Promise<boolean> {
   try {
+    if (!publicKeySpkiBase64 || !signatureBase64) return false;
     const subtle = getSubtle();
     const spkiBytes = base64ToUint8Array(publicKeySpkiBase64);
     const pubKey = await subtle.importKey(
@@ -131,13 +138,29 @@ export async function verifyCanonicalPayload(
       ['verify']
     );
     const sigBytes = base64ToUint8Array(signatureBase64);
-    const dataBytes = new TextEncoder().encode(JSON.stringify(payload));
+    const dataBytes = new TextEncoder().encode(canonicalJsonStringify(payload));
     return await subtle.verify(
       { name: 'ECDSA', hash: 'SHA-256' },
       pubKey,
       sigBytes as BufferSource,
       dataBytes as BufferSource
     );
+  } catch {
+    return false;
+  }
+}
+
+export async function verifyDescriptorIdentity(desc: DeviceIdentityDescriptor): Promise<boolean> {
+  try {
+    if (!desc.deviceId || !desc.publicKeySpki || !desc.ecdhPublicKeySpki || !desc.fingerprint) {
+      return false;
+    }
+    const spkiBytes = base64ToUint8Array(desc.publicKeySpki);
+    const actualFp = await sha256Hex(spkiBytes);
+    if (actualFp.toLowerCase() !== desc.fingerprint.toLowerCase()) {
+      return false;
+    }
+    return isValidDeviceIdForFingerprint(desc.deviceId, actualFp);
   } catch {
     return false;
   }

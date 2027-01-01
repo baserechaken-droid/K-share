@@ -17,7 +17,7 @@ import type {
 import type { StoredDeviceKeyPair } from './cryptoEngine.ts';
 
 const DB_NAME = 'kshare_local_store_v1';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 export interface TrustedDeviceRecord {
   deviceId: string;
@@ -86,6 +86,15 @@ export interface LocalSettingsRecord {
   clipboardSyncEnabled: boolean;
   autoDeleteClipboardMinutes: number;
   chunkSizeBytes: number;
+  customCoordinatorUrl?: string;
+}
+
+export interface PendingReceiveRecord {
+  transferId: string;
+  senderDeviceId: string;
+  conflictPolicy: 'ask' | 'replace' | 'rename' | 'skip';
+  offer: import('../../shared/protocol/kshareProtocol.ts').TransferOfferPayload;
+  updatedAt: number;
 }
 
 export type LocalClipboardItem = ClipboardSyncPayload & {
@@ -120,6 +129,9 @@ function openDb(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains('clipboardHistory')) {
         db.createObjectStore('clipboardHistory', { keyPath: 'clipId' });
+      }
+      if (!db.objectStoreNames.contains('pendingReceiveOffers')) {
+        db.createObjectStore('pendingReceiveOffers', { keyPath: 'transferId' });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -276,3 +288,16 @@ export async function clearClipboardHistory(): Promise<void> {
     tx.onerror = () => reject(tx.error);
   });
 }
+
+export async function savePendingReceiveOffer(rec: PendingReceiveRecord): Promise<void> {
+  await idbPut('pendingReceiveOffers', rec);
+}
+
+export async function getPendingReceiveOffers(): Promise<PendingReceiveRecord[]> {
+  return await idbGetAll<PendingReceiveRecord>('pendingReceiveOffers');
+}
+
+export async function deletePendingReceiveOffer(transferId: string): Promise<void> {
+  await idbDelete('pendingReceiveOffers', transferId);
+}
+

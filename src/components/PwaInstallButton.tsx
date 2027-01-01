@@ -229,14 +229,19 @@ export const PwaInstallButton: React.FC<{ variant?: 'sidebar' | 'compact' | 'hea
                   </p>
                 </div>
               ) : (
-                <div className="p-3.5 rounded-lg bg-neutral-50 dark:bg-[#0D1016] border border-neutral-200 dark:border-neutral-800 space-y-1">
+                <div className="p-3.5 rounded-lg bg-neutral-50 dark:bg-[#0D1016] border border-neutral-200 dark:border-neutral-800 space-y-1.5">
                   <div className="font-semibold flex items-center gap-2 text-neutral-900 dark:text-neutral-100">
                     <Laptop className="w-4 h-4 text-blue-500" />
                     Android Chrome &amp; Desktop
                   </div>
                   <p className="text-neutral-600 dark:text-neutral-400">
-                    In a standalone Chrome/Edge tab, tap <strong>Install App</strong> or open the browser menu (<strong>⋮ → Install app</strong>). Once installed on Android, K-SHARE also appears in your system Share Sheet.
+                    Open the standalone tab in Chrome or Edge, then tap <strong>Install App</strong> or open the browser menu (<strong>⋮ → Install app</strong> or <strong>Add to Home screen</strong>).
                   </p>
+                  {typeof window !== 'undefined' && window.location.hostname.startsWith('ais-dev-') && (
+                    <p className="text-amber-600 dark:text-amber-400">
+                      Note: Android&apos;s WebAPK installer cannot access private <span className="font-mono">ais-dev-</span> preview links behind Google login. If Android Chrome says the app cannot be installed here, open the published <strong>Shared App URL</strong> (<span className="font-mono">ais-pre-...</span>) or choose <strong>Add to Home screen → Create shortcut</strong>.
+                    </p>
+                  )}
                 </div>
               )}
             </div>

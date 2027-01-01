@@ -231,12 +231,16 @@ export default function App() {
         chunkSizeBytes: DEFAULT_CHUNK_SIZE_BYTES,
       };
 
-      // Check URL query for QR pairing room / token
+      // Check URL query for QR pairing room / token / custom LAN coordinator
       const params = new URLSearchParams(window.location.search);
       const urlRoom = params.get('room');
+      const urlCoordinator = params.get('coordinator');
       const pairToken = params.get('pair');
       if (urlRoom) {
         initialSettings = { ...initialSettings, roomId: urlRoom };
+      }
+      if (urlCoordinator && /^wss?:\/\//i.test(urlCoordinator)) {
+        initialSettings = { ...initialSettings, customCoordinatorUrl: urlCoordinator };
       }
 
       const [td, recFiles, hist, clips] = await Promise.all([
@@ -324,6 +328,7 @@ export default function App() {
         trustedDevices: td,
         autoAcceptTrusted: initialSettings.acceptanceMode === 'auto-trusted',
         existingFileNames: recFiles.map((r) => r.name),
+        customCoordinatorUrl: initialSettings.customCoordinatorUrl || '',
       });
 
       engineRef.current = engine;
@@ -371,6 +376,7 @@ export default function App() {
       trustedDevices,
       autoAcceptTrusted: settings.acceptanceMode === 'auto-trusted',
       existingFileNames: receivedFiles.map((f) => f.name),
+      customCoordinatorUrl: settings.customCoordinatorUrl || '',
     });
   }, [settings, trustedDevices, receivedFiles]);
 
@@ -471,12 +477,16 @@ export default function App() {
     const filesToSend = overrideFiles || selectedFiles;
     if (!engineRef.current || filesToSend.length === 0 || targetIds.length === 0) return;
     setBannerError(null);
-    await engineRef.current.sendFilesToTargets(filesToSend, targetIds, {
-      initiatedByGesture,
-      chunkSize: settings.chunkSizeBytes,
-      encryptE2EE,
-    });
-    setActiveNav('transfers');
+    try {
+      await engineRef.current.sendFilesToTargets(filesToSend, targetIds, {
+        initiatedByGesture,
+        chunkSize: settings.chunkSizeBytes,
+        encryptE2EE,
+      });
+      setActiveNav('transfers');
+    } catch (e) {
+      setBannerError(e instanceof Error ? e.message : 'Unable to start file transfer');
+    }
   };
 
   const handleDropFilesOnDevice = (deviceId: string, droppedFiles: File[]) => {
@@ -1700,7 +1710,23 @@ export default function App() {
                   </select>
                 </div>
 
-                <div className="flex items-center justify-between p-4 rounded-xl bg-neutral-50 dark:bg-[#0D1016] border border-neutral-200 dark:border-neutral-800">
+                <div className="md:col-span-2">
+                  <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1.5">
+                    Custom Offline LAN / Desktop Coordinator URL (optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={settings.customCoordinatorUrl || ''}
+                    onChange={(e) => updateSettings({ customCoordinatorUrl: e.target.value })}
+                    placeholder="Leave blank for default relay, or enter e.g. ws://192.168.1.42:3737/ws/kshare"
+                    className="w-full px-3.5 py-2 text-sm font-mono rounded-lg bg-neutral-50 dark:bg-[#0D1016] border border-neutral-200 dark:border-neutral-700"
+                  />
+                  <p className="text-[11px] text-neutral-500 mt-1">
+                    Point directly to a local K-SHARE Desktop Agent running with <code className="font-mono">--coordinator</code> to discover and stream offline over Wi-Fi / hotspot without internet access.
+                  </p>
+                </div>
+
+                <div className="flex items-center justify-between p-4 rounded-xl bg-neutral-50 dark:bg-[#0D1016] border border-neutral-200 dark:border-neutral-800 md:col-span-2">
                   <div>
                     <div className="text-sm font-medium">Low-Power Mode</div>
                     <div className="text-xs text-neutral-500 mt-0.5">
@@ -1759,6 +1785,18 @@ export default function App() {
         open={qrModalOpen}
         localDevice={localDescriptor}
         onJoinRoom={(roomId) => updateSettings({ roomId })}
+        onCreateDirectOffer={() => {
+          if (!engineRef.current) throw new Error('Transfer engine initializing');
+          return engineRef.current.createManualDirectOffer();
+        }}
+        onAcceptDirectOffer={(offerToken) => {
+          if (!engineRef.current) throw new Error('Transfer engine initializing');
+          return engineRef.current.acceptManualDirectOffer(offerToken);
+        }}
+        onCompleteDirectAnswer={(offerId, answerToken) => {
+          if (!engineRef.current) throw new Error('Transfer engine initializing');
+          return engineRef.current.completeManualDirectAnswer(offerId, answerToken);
+        }}
         onClose={() => setQrModalOpen(false)}
       />
 

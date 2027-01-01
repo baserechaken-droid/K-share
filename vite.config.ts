@@ -12,7 +12,8 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: ['icon.svg', 'apple-touch-icon.png', 'share-target-sw.js'],
+        useCredentials: true,
+        includeAssets: ['icon.svg', 'pwa-192x192.png', 'apple-touch-icon.png', 'share-target-sw.js'],
         manifest: {
           id: '/',
           name: 'K-SHARE — Universal Wireless Transfer',
@@ -22,6 +23,7 @@ export default defineConfig(() => {
           theme_color: '#0B0D11',
           background_color: '#0B0D11',
           display: 'standalone',
+          orientation: 'any',
           start_url: '/',
           scope: '/',
           icons: [
@@ -55,7 +57,20 @@ export default defineConfig(() => {
               files: [
                 {
                   name: 'shared_files',
-                  accept: ['*/*'],
+                  accept: [
+                    'image/*',
+                    'video/*',
+                    'audio/*',
+                    'text/*',
+                    'application/pdf',
+                    'application/zip',
+                    'application/x-zip-compressed',
+                    'application/msword',
+                    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+                    'application/octet-stream',
+                  ],
                 },
               ],
             },

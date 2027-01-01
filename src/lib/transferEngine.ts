@@ -10,9 +10,12 @@
  */
 
 import {
+  buildCanonicalSigningObject,
   DEFAULT_CHUNK_SIZE_BYTES,
   KSHARE_MIN_SUPPORTED_VERSION,
   KSHARE_PROTOCOL_VERSION,
+  ReplayProtectionWindow,
+  sanitizeRelativePath,
   type ClipboardSyncPayload,
   type DeviceIdentityDescriptor,
   type DevicePlatform,
@@ -27,6 +30,8 @@ import {
   type TransferAckPayload,
   type TransferChunkPayload,
   type TransferOfferPayload,
+  type TransferResumeRequestPayload,
+  type TransferResumeResponsePayload,
   type TransferState,
   type TransferVerifiedPayload,
   type TransportType,
@@ -42,12 +47,17 @@ import {
   sha256Hex,
   signCanonicalPayload,
   StreamingSha256,
+  verifyCanonicalPayload,
+  verifyDescriptorIdentity,
   type StoredDeviceKeyPair,
 } from './cryptoEngine.ts';
 import {
   clearChunksForTransfer,
+  deletePendingReceiveOffer,
   getChunksForTransferFile,
+  getPendingReceiveOffers,
   saveChunkForResume,
+  savePendingReceiveOffer,
   saveReceivedFile,
   saveTransferRecord,
   type LocalClipboardItem,
@@ -138,9 +148,12 @@ export class KShareTransferEngine {
 
   private wsPeersMap = new Map<string, DeviceIdentityDescriptor>();
   private bcPeersMap = new Map<string, DeviceIdentityDescriptor>();
+  private manualPeersMap = new Map<string, DeviceIdentityDescriptor>();
   private trustedMap = new Map<string, TrustedDeviceRecord>();
   private autoAcceptTrusted = false;
   private existingFileNames = new Set<string>();
+  private customCoordinatorUrl = '';
+  private directReplayGuard = new ReplayProtectionWindow(5 * 60 * 1000);
 
   private transfers = new Map<string, ActiveTransferSession>();
   private outgoingFileSources = new Map<string, File>();
@@ -149,6 +162,7 @@ export class KShareTransferEngine {
   private cancelledTransfers = new Set<string>();
   private rtcConnections = new Map<string, RTCPeerConnection>();
   private rtcDataChannels = new Map<string, RTCDataChannel>();
+  private pendingManualOffers = new Map<string, { pc: RTCPeerConnection; dc: RTCDataChannel }>();
   private pendingPairingNonces = new Map<string, string>();
   private pendingOffers = new Map<string, TransferOfferPayload>();
   private receiveTrackers = new Map<
@@ -190,13 +204,18 @@ export class KShareTransferEngine {
   }
 
   private getMergedPeer(deviceId: string): DeviceIdentityDescriptor | undefined {
-    return this.bcPeersMap.get(deviceId) || this.wsPeersMap.get(deviceId);
+    return (
+      this.manualPeersMap.get(deviceId) ||
+      this.bcPeersMap.get(deviceId) ||
+      this.wsPeersMap.get(deviceId)
+    );
   }
 
   private emitMergedPeers(): void {
     const merged = new Map<string, DeviceIdentityDescriptor>();
     for (const [id, d] of this.wsPeersMap) merged.set(id, d);
     for (const [id, d] of this.bcPeersMap) merged.set(id, d);
+    for (const [id, d] of this.manualPeersMap) merged.set(id, d);
     this.callbacks.onPeersUpdated(Array.from(merged.values()));
   }
 
@@ -204,8 +223,10 @@ export class KShareTransferEngine {
     trustedDevices?: TrustedDeviceRecord[];
     autoAcceptTrusted?: boolean;
     existingFileNames?: string[];
+    customCoordinatorUrl?: string;
   }): void {
     let reRegister = false;
+    let reconnectWs = false;
     if (partial.deviceName && partial.deviceName !== this.descriptor.deviceName) {
       this.descriptor.deviceName = partial.deviceName;
       reRegister = true;
@@ -230,6 +251,20 @@ export class KShareTransferEngine {
     if (partial.existingFileNames) {
       this.existingFileNames = new Set(partial.existingFileNames);
     }
+    if (
+      typeof partial.customCoordinatorUrl === 'string' &&
+      partial.customCoordinatorUrl.trim() !== this.customCoordinatorUrl
+    ) {
+      this.customCoordinatorUrl = partial.customCoordinatorUrl.trim();
+      reconnectWs = true;
+    }
+
+    if (reconnectWs) {
+      this.ws?.close();
+      this.ws = null;
+      this.connect();
+      return;
+    }
 
     if (reRegister) {
       if (this.ws?.readyState === WebSocket.OPEN) {
@@ -242,6 +277,9 @@ export class KShareTransferEngine {
   connect(): void {
     if (this.isDisposed) return;
 
+    // Restore interrupted incoming receive manifests from IndexedDB
+    void this.restoreInterruptedReceives();
+
     // 1. Instant same-device BroadcastChannel mesh (<1ms discovery, works offline)
     if (typeof BroadcastChannel !== 'undefined' && !this.localBc) {
       this.localBc = new BroadcastChannel('kshare_instant_mesh_v1');
@@ -251,7 +289,6 @@ export class KShareTransferEngine {
           if (msg.descriptor.roomId === this.descriptor.roomId && msg.descriptor.visibility !== 'hidden') {
             this.bcPeersMap.set(msg.descriptor.deviceId, msg.descriptor);
             this.emitMergedPeers();
-            // Reply with our own presence immediately
             this.localBc?.postMessage({ kind: 'announce-reply', descriptor: this.descriptor });
           }
         } else if (msg.kind === 'announce-reply' && msg.descriptor && msg.descriptor.deviceId !== this.keys.deviceId) {
@@ -264,20 +301,24 @@ export class KShareTransferEngine {
           this.emitMergedPeers();
         } else if (msg.kind === 'envelope' && msg.envelope) {
           if (!msg.envelope.targetDeviceId || msg.envelope.targetDeviceId === this.keys.deviceId) {
-            void this.handleIncomingEnvelope(msg.envelope);
+            void this.handleIncomingEnvelope(msg.envelope, 'broadcast-channel');
           }
         }
       };
       this.announceBroadcastChannel();
     }
 
-    // 2. WebSocket Relay & Signaling across devices/networks
+    // 2. WebSocket Relay & Signaling (default same-origin or custom local LAN coordinator URL)
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
 
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${proto}//${window.location.host}/ws/kshare`;
+    const defaultProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const defaultWsUrl = `${defaultProto}//${window.location.host}/ws/kshare`;
+    const wsUrl =
+      this.customCoordinatorUrl && /^wss?:\/\//i.test(this.customCoordinatorUrl)
+        ? this.customCoordinatorUrl
+        : defaultWsUrl;
     const socket = new WebSocket(wsUrl);
     this.ws = socket;
 
@@ -354,23 +395,17 @@ export class KShareTransferEngine {
       type,
       payload,
     };
-    envelope.signature = await signCanonicalPayload(this.keys.signingPrivateKeyJwk, {
-      protocolVersion: envelope.protocolVersion,
-      messageId: envelope.messageId,
-      seq: envelope.seq,
-      timestamp: envelope.timestamp,
-      senderDeviceId: envelope.senderDeviceId,
-      targetDeviceId: envelope.targetDeviceId,
-      type: envelope.type,
-    });
+    envelope.signature = await signCanonicalPayload(
+      this.keys.signingPrivateKeyJwk,
+      buildCanonicalSigningObject(envelope)
+    );
 
     const serialized = JSON.stringify(envelope);
 
-    // Prefer direct WebRTC DataChannel if open for targeted transfer chunks/acks
+    // Prefer direct WebRTC DataChannel if open for targeted peer messages
     if (targetDeviceId) {
       const dc = this.rtcDataChannels.get(targetDeviceId);
-      if (dc && dc.readyState === 'open' && (type === 'transfer:chunk' || type === 'transfer:ack')) {
-        // Wait gently if DataChannel send buffer is saturated (> 4 MiB)
+      if (dc && dc.readyState === 'open' && type !== 'webrtc:signal') {
         while (dc.bufferedAmount > 4 * 1024 * 1024 && dc.readyState === 'open') {
           await new Promise((r) => setTimeout(r, 10));
         }
@@ -398,23 +433,96 @@ export class KShareTransferEngine {
     this.ws.send(serialized);
   }
 
-  private async handleIncomingRaw(raw: string): Promise<void> {
+  private async handleIncomingRaw(raw: string, sourceChannel = 'ws'): Promise<void> {
     let envelope: ProtocolEnvelope;
     try {
       envelope = JSON.parse(raw) as ProtocolEnvelope;
     } catch {
       return;
     }
-    await this.handleIncomingEnvelope(envelope);
+    await this.handleIncomingEnvelope(envelope, sourceChannel);
   }
 
-  private async handleIncomingEnvelope(envelope: ProtocolEnvelope): Promise<void> {
+  private async verifyIncomingPeerEnvelope(
+    envelope: ProtocolEnvelope,
+    sourceChannel: string
+  ): Promise<boolean> {
+    // Relay server control frames are delivered over the authenticated WebSocket endpoint
+    if (
+      envelope.senderDeviceId === 'kshare-relay-coordinator' &&
+      sourceChannel === 'ws' &&
+      (envelope.type === 'device:list' || envelope.type === 'capability:ack' || envelope.type === 'error')
+    ) {
+      return true;
+    }
+
+    // Enforce replay protection on direct channels (WebRTC DataChannel & BroadcastChannel)
+    if (sourceChannel !== 'ws') {
+      const replay = this.directReplayGuard.validate(envelope, Date.now(), sourceChannel);
+      if (!replay.valid) {
+        this.callbacks.onProtocolError({
+          code: 'REPLAY_DETECTED',
+          message: replay.reason || 'Replay detected on direct channel',
+          recoverable: true,
+        });
+        return false;
+      }
+    }
+
+    if (!envelope.signature) {
+      return false;
+    }
+
+    // Resolve and authenticate sender public key (prefer pinned trusted key)
+    let senderPubKeySpki = '';
+    const trusted = this.trustedMap.get(envelope.senderDeviceId);
+    if (trusted && !trusted.revoked) {
+      senderPubKeySpki = trusted.publicKeySpki;
+    } else if (envelope.type === 'pair:request') {
+      const req = envelope.payload as PairRequestPayload;
+      if (req?.requester?.deviceId === envelope.senderDeviceId && (await verifyDescriptorIdentity(req.requester))) {
+        senderPubKeySpki = req.requester.publicKeySpki;
+      }
+    } else if (envelope.type === 'pair:challenge') {
+      const ch = envelope.payload as PairChallengePayload;
+      if (ch?.responder?.deviceId === envelope.senderDeviceId && (await verifyDescriptorIdentity(ch.responder))) {
+        senderPubKeySpki = ch.responder.publicKeySpki;
+      }
+    } else {
+      const peer = this.getMergedPeer(envelope.senderDeviceId);
+      if (peer && (await verifyDescriptorIdentity(peer))) {
+        senderPubKeySpki = peer.publicKeySpki;
+      }
+    }
+
+    if (!senderPubKeySpki) return false;
+
+    return await verifyCanonicalPayload(
+      senderPubKeySpki,
+      buildCanonicalSigningObject(envelope),
+      envelope.signature
+    );
+  }
+
+  private async handleIncomingEnvelope(envelope: ProtocolEnvelope, sourceChannel = 'ws'): Promise<void> {
+    const authentic = await this.verifyIncomingPeerEnvelope(envelope, sourceChannel);
+    if (!authentic) {
+      this.callbacks.onProtocolError({
+        code: 'AUTH_FAILED',
+        message: `Rejected unauthenticated ${envelope.type} message from ${envelope.senderDeviceId}`,
+        recoverable: true,
+      });
+      return;
+    }
+
     switch (envelope.type) {
       case 'device:list': {
         const list = (envelope.payload as { devices: DeviceIdentityDescriptor[] })?.devices || [];
         this.wsPeersMap.clear();
         for (const d of list) {
-          this.wsPeersMap.set(d.deviceId, d);
+          if (await verifyDescriptorIdentity(d)) {
+            this.wsPeersMap.set(d.deviceId, d);
+          }
         }
         this.emitMergedPeers();
         break;
@@ -562,6 +670,48 @@ export class KShareTransferEngine {
           t.state = 'cancelled';
           this.emitTransfers();
           await this.persistHistory(t);
+        }
+        break;
+      }
+
+      case 'transfer:resume-request': {
+        const req = envelope.payload as TransferResumeRequestPayload;
+        const session = this.transfers.get(req.transferId);
+        const manifest = session?.files.find((f) => f.fileId === req.fileId);
+        if (session && manifest) {
+          const receivedSet = new Set(req.receivedChunkIndices || []);
+          const missing: number[] = [];
+          for (let i = 0; i < manifest.totalChunks; i++) {
+            if (!receivedSet.has(i)) missing.push(i);
+          }
+          const canResume = this.outgoingFileSources.has(`${req.transferId}:${req.fileId}`);
+          await this.sendEnvelope(
+            'transfer:resume-response',
+            {
+              transferId: req.transferId,
+              fileId: req.fileId,
+              missingChunkIndices: missing,
+              canResume,
+            } satisfies TransferResumeResponsePayload,
+            envelope.senderDeviceId
+          );
+          if (canResume && missing.length > 0 && session.state === 'paused') {
+            session.state = 'transferring';
+            this.pausedTransfers.delete(req.transferId);
+            this.emitTransfers();
+          }
+        }
+        break;
+      }
+
+      case 'transfer:resume-response': {
+        const res = envelope.payload as TransferResumeResponsePayload;
+        const session = this.transfers.get(res.transferId);
+        if (session && !res.canResume) {
+          session.state = 'failed';
+          session.errorMessage = 'Sender no longer holds the source file for resume';
+          this.emitTransfers();
+          await deletePendingReceiveOffer(res.transferId);
         }
         break;
       }
@@ -792,7 +942,7 @@ export class KShareTransferEngine {
         }
       };
       dc.onmessage = (ev) => {
-        void this.handleIncomingRaw(String(ev.data));
+        void this.handleIncomingRaw(String(ev.data), `rtc:${targetDeviceId}`);
       };
       pc.onicecandidate = (ev) => {
         if (ev.candidate) {
@@ -828,7 +978,7 @@ export class KShareTransferEngine {
           const ch = ev.channel;
           this.rtcDataChannels.set(senderId, ch);
           ch.onmessage = (msgEv) => {
-            void this.handleIncomingRaw(String(msgEv.data));
+            void this.handleIncomingRaw(String(msgEv.data), `rtc:${senderId}`);
           };
         };
         pc.onicecandidate = (ev) => {
@@ -909,16 +1059,32 @@ export class KShareTransferEngine {
       }
     }
 
+    const sanitizedOffer: TransferOfferPayload = {
+      ...offer,
+      files: offer.files.map((f) => ({
+        ...f,
+        relativePath: sanitizeRelativePath(f.relativePath || f.name),
+      })),
+    };
+
     let senderId = '';
-    for (const p of [...this.bcPeersMap.values(), ...this.wsPeersMap.values()]) {
-      if (p.fingerprint === offer.senderFingerprint || p.deviceName === offer.senderName) {
+    for (const p of [...this.manualPeersMap.values(), ...this.bcPeersMap.values(), ...this.wsPeersMap.values()]) {
+      if (p.fingerprint === sanitizedOffer.senderFingerprint || p.deviceName === sanitizedOffer.senderName) {
         senderId = p.deviceId;
         break;
       }
     }
 
+    await savePendingReceiveOffer({
+      transferId,
+      senderDeviceId: senderId,
+      conflictPolicy,
+      offer: sanitizedOffer,
+      updatedAt: Date.now(),
+    });
+
     this.receiveTrackers.set(transferId, {
-      offer,
+      offer: sanitizedOffer,
       senderDeviceId: senderId,
       conflictPolicy,
       receivedChunksPerFile: receivedMap,
@@ -928,21 +1094,21 @@ export class KShareTransferEngine {
 
     const session: ActiveTransferSession = {
       transferId,
-      broadcastGroupId: offer.broadcastGroupId,
+      broadcastGroupId: sanitizedOffer.broadcastGroupId,
       direction: 'receive',
       peerDeviceId: senderId,
-      peerDeviceName: offer.senderName,
-      files: offer.files,
-      totalBytes: offer.totalBytes,
+      peerDeviceName: sanitizedOffer.senderName,
+      files: sanitizedOffer.files,
+      totalBytes: sanitizedOffer.totalBytes,
       transferredBytes: alreadyReceivedBytes,
       measuredBytesPerSec: 0,
       estimatedSecondsRemaining: null,
       state: 'transferring',
       transport: this.rtcDataChannels.get(senderId)?.readyState === 'open' ? 'webrtc-datachannel' : 'websocket-relay',
-      initiatedByGesture: offer.initiatedByGesture,
-      isFolderBundle: offer.isFolderBundle,
-      folderName: offer.folderName,
-      encrypted: offer.encryptedWithSessionKey,
+      initiatedByGesture: sanitizedOffer.initiatedByGesture,
+      isFolderBundle: sanitizedOffer.isFolderBundle,
+      folderName: sanitizedOffer.folderName,
+      encrypted: sanitizedOffer.encryptedWithSessionKey,
       createdAt: Date.now(),
       startedAt: Date.now(),
     };
@@ -1257,6 +1423,7 @@ export class KShareTransferEngine {
     this.emitTransfers();
 
     let allValid = true;
+    const verifiedFiles: ReceivedFileRecord[] = [];
 
     for (const manifest of tracker.offer.files) {
       if (this.existingFileNames.has(manifest.name) && tracker.conflictPolicy === 'skip') {
@@ -1264,20 +1431,45 @@ export class KShareTransferEngine {
       }
 
       const expectedSha256 = fileDigests?.[manifest.fileId] || manifest.sha256;
+      const hasValidExpectedDigest = /^[a-f0-9]{64}$/i.test(expectedSha256 || '');
       const chunks = await getChunksForTransferFile(transferId, manifest.fileId);
       const rollingSha = new StreamingSha256();
       const blobParts: BlobPart[] = [];
       let totalLen = 0;
 
-      for (const c of chunks) {
+      let chunkSequenceValid = chunks.length === manifest.totalChunks;
+      for (let i = 0; i < chunks.length; i++) {
+        const c = chunks[i];
+        if (c.chunkIndex !== i) {
+          chunkSequenceValid = false;
+        }
         rollingSha.update(c.data);
         blobParts.push(c.data as BlobPart);
         totalLen += c.data.byteLength;
       }
 
       const fullHash = rollingSha.digestHex();
-      const valid = expectedSha256 === 'streaming' ? true : fullHash === expectedSha256;
-      if (!valid) allValid = false;
+      const valid =
+        hasValidExpectedDigest &&
+        chunkSequenceValid &&
+        totalLen === manifest.size &&
+        fullHash.toLowerCase() === expectedSha256.toLowerCase();
+
+      if (!valid) {
+        allValid = false;
+        await this.sendEnvelope(
+          'transfer:verified',
+          {
+            transferId,
+            fileId: manifest.fileId,
+            verifiedSha256: fullHash,
+            integrityValid: false,
+            bytesReceived: totalLen,
+          } satisfies TransferVerifiedPayload,
+          tracker.senderDeviceId
+        );
+        continue;
+      }
 
       let finalName = manifest.name;
       if (this.existingFileNames.has(finalName) && tracker.conflictPolicy === 'rename') {
@@ -1295,18 +1487,16 @@ export class KShareTransferEngine {
         transferId,
         fileId: manifest.fileId,
         name: finalName,
-        relativePath: manifest.relativePath,
+        relativePath: sanitizeRelativePath(manifest.relativePath || finalName),
         mimeType: manifest.mimeType,
         size: totalLen,
         sha256: fullHash,
-        verified: valid,
+        verified: true,
         senderDeviceName: tracker.offer.senderName,
         receivedAt: Date.now(),
         blob,
       };
-      await saveReceivedFile(rec);
-      this.existingFileNames.add(finalName);
-      this.callbacks.onFileReceived(rec);
+      verifiedFiles.push(rec);
 
       await this.sendEnvelope(
         'transfer:verified',
@@ -1314,16 +1504,34 @@ export class KShareTransferEngine {
           transferId,
           fileId: manifest.fileId,
           verifiedSha256: fullHash,
-          integrityValid: valid,
+          integrityValid: true,
           bytesReceived: totalLen,
         } satisfies TransferVerifiedPayload,
         tracker.senderDeviceId
       );
     }
 
-    await clearChunksForTransfer(transferId);
-    session.state = allValid ? 'completed' : 'failed';
-    session.estimatedSecondsRemaining = 0;
+    if (allValid) {
+      for (const rec of verifiedFiles) {
+        await saveReceivedFile(rec);
+        this.existingFileNames.add(rec.name);
+        this.callbacks.onFileReceived(rec);
+      }
+      await clearChunksForTransfer(transferId);
+      await deletePendingReceiveOffer(transferId);
+      session.state = 'completed';
+      session.estimatedSecondsRemaining = 0;
+    } else {
+      session.state = 'failed';
+      session.errorMessage = 'SHA-256 verification failed or chunks incomplete; resumable chunks retained.';
+      this.callbacks.onProtocolError({
+        code: 'CHECKSUM_FAILED',
+        message: 'Incoming file failed SHA-256 verification and was not marked complete.',
+        recoverable: true,
+        transferId,
+      });
+    }
+
     this.emitTransfers();
     await this.persistHistory(session, allValid);
   }
@@ -1344,7 +1552,177 @@ export class KShareTransferEngine {
     if (t && t.state === 'paused') {
       t.state = 'transferring';
       this.emitTransfers();
+      if (t.direction === 'receive') {
+        void this.requestResumeForReceive(transferId);
+      }
     }
+  }
+
+  private async restoreInterruptedReceives(): Promise<void> {
+    const pending = await getPendingReceiveOffers();
+    for (const rec of pending) {
+      if (this.transfers.has(rec.transferId)) continue;
+      const receivedMap = new Map<string, Set<number>>();
+      let bytes = 0;
+      for (const f of rec.offer.files) {
+        const chunks = await getChunksForTransferFile(rec.transferId, f.fileId);
+        const set = new Set<number>();
+        for (const c of chunks) {
+          set.add(c.chunkIndex);
+          bytes += c.data.byteLength;
+        }
+        receivedMap.set(f.fileId, set);
+      }
+      this.receiveTrackers.set(rec.transferId, {
+        offer: rec.offer,
+        senderDeviceId: rec.senderDeviceId,
+        conflictPolicy: rec.conflictPolicy,
+        receivedChunksPerFile: receivedMap,
+        lastMeasureTime: performance.now(),
+        bytesSinceLastMeasure: 0,
+      });
+      this.transfers.set(rec.transferId, {
+        transferId: rec.transferId,
+        broadcastGroupId: rec.offer.broadcastGroupId,
+        direction: 'receive',
+        peerDeviceId: rec.senderDeviceId,
+        peerDeviceName: rec.offer.senderName,
+        files: rec.offer.files,
+        totalBytes: rec.offer.totalBytes,
+        transferredBytes: bytes,
+        measuredBytesPerSec: 0,
+        estimatedSecondsRemaining: null,
+        state: 'paused',
+        transport: 'websocket-relay',
+        initiatedByGesture: rec.offer.initiatedByGesture,
+        isFolderBundle: rec.offer.isFolderBundle,
+        folderName: rec.offer.folderName,
+        encrypted: rec.offer.encryptedWithSessionKey,
+        createdAt: rec.updatedAt,
+      });
+    }
+    if (pending.length > 0) this.emitTransfers();
+  }
+
+  private async requestResumeForReceive(transferId: string): Promise<void> {
+    const tracker = this.receiveTrackers.get(transferId);
+    if (!tracker || !tracker.senderDeviceId) return;
+    for (const f of tracker.offer.files) {
+      const received = Array.from(tracker.receivedChunksPerFile.get(f.fileId) || []);
+      await this.sendEnvelope(
+        'transfer:resume-request',
+        { transferId, fileId: f.fileId, receivedChunkIndices: received } satisfies TransferResumeRequestPayload,
+        tracker.senderDeviceId
+      ).catch(() => {});
+    }
+  }
+
+  /**
+   * Serverless Direct WebRTC Exchange (works 100% offline with zero signaling server via QR/copy).
+   */
+  async createManualDirectOffer(): Promise<{ offerId: string; token: string }> {
+    if (typeof RTCPeerConnection === 'undefined') {
+      throw new Error('WebRTC is unavailable in this browser');
+    }
+    const offerId = crypto.randomUUID();
+    const pc = new RTCPeerConnection({ iceServers: [] });
+    const dc = pc.createDataChannel(`kshare-direct-${offerId}`, { ordered: true });
+    this.pendingManualOffers.set(offerId, { pc, dc });
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await new Promise<void>((resolve) => {
+      if (pc.iceGatheringState === 'complete') return resolve();
+      const timer = window.setTimeout(resolve, 1200);
+      pc.onicegatheringstatechange = () => {
+        if (pc.iceGatheringState === 'complete') {
+          window.clearTimeout(timer);
+          resolve();
+        }
+      };
+    });
+
+    const bundle = {
+      offerId,
+      descriptor: this.descriptor,
+      sdp: pc.localDescription?.sdp || offer.sdp,
+    };
+    return {
+      offerId,
+      token: btoa(JSON.stringify(bundle)),
+    };
+  }
+
+  async acceptManualDirectOffer(offerToken: string): Promise<string> {
+    const bundle = JSON.parse(atob(offerToken.trim())) as {
+      offerId: string;
+      descriptor: DeviceIdentityDescriptor;
+      sdp: string;
+    };
+    if (!(await verifyDescriptorIdentity(bundle.descriptor))) {
+      throw new Error('Remote peer identity fingerprint verification failed');
+    }
+    const pc = new RTCPeerConnection({ iceServers: [] });
+    const peerId = bundle.descriptor.deviceId;
+    this.rtcConnections.set(peerId, pc);
+    this.manualPeersMap.set(peerId, bundle.descriptor);
+    this.emitMergedPeers();
+
+    pc.ondatachannel = (ev) => {
+      const ch = ev.channel;
+      this.rtcDataChannels.set(peerId, ch);
+      ch.onmessage = (msgEv) => {
+        void this.handleIncomingRaw(String(msgEv.data), `rtc:${peerId}`);
+      };
+    };
+
+    await pc.setRemoteDescription({ type: 'offer', sdp: bundle.sdp });
+    const answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+    await new Promise<void>((resolve) => {
+      if (pc.iceGatheringState === 'complete') return resolve();
+      const timer = window.setTimeout(resolve, 1200);
+      pc.onicegatheringstatechange = () => {
+        if (pc.iceGatheringState === 'complete') {
+          window.clearTimeout(timer);
+          resolve();
+        }
+      };
+    });
+
+    return btoa(
+      JSON.stringify({
+        offerId: bundle.offerId,
+        descriptor: this.descriptor,
+        sdp: pc.localDescription?.sdp || answer.sdp,
+      })
+    );
+  }
+
+  async completeManualDirectAnswer(offerId: string, answerToken: string): Promise<void> {
+    const pending = this.pendingManualOffers.get(offerId);
+    if (!pending) throw new Error('Manual WebRTC offer session expired');
+    const bundle = JSON.parse(atob(answerToken.trim())) as {
+      offerId: string;
+      descriptor: DeviceIdentityDescriptor;
+      sdp: string;
+    };
+    if (!(await verifyDescriptorIdentity(bundle.descriptor))) {
+      throw new Error('Remote peer identity fingerprint verification failed');
+    }
+
+    const peerId = bundle.descriptor.deviceId;
+    this.rtcConnections.set(peerId, pending.pc);
+    pending.dc.onopen = () => {
+      this.rtcDataChannels.set(peerId, pending.dc);
+    };
+    pending.dc.onmessage = (msgEv) => {
+      void this.handleIncomingRaw(String(msgEv.data), `rtc:${peerId}`);
+    };
+    await pending.pc.setRemoteDescription({ type: 'answer', sdp: bundle.sdp });
+    this.pendingManualOffers.delete(offerId);
+    this.manualPeersMap.set(peerId, bundle.descriptor);
+    this.emitMergedPeers();
   }
 
   async cancelTransfer(transferId: string): Promise<void> {
@@ -1367,6 +1745,7 @@ export class KShareTransferEngine {
     const allPeers = new Map<string, DeviceIdentityDescriptor>();
     for (const [id, p] of this.wsPeersMap) allPeers.set(id, p);
     for (const [id, p] of this.bcPeersMap) allPeers.set(id, p);
+    for (const [id, p] of this.manualPeersMap) allPeers.set(id, p);
 
     const trustedPeers = Array.from(allPeers.values()).filter((p) => {
       const rec = this.trustedMap.get(p.deviceId);

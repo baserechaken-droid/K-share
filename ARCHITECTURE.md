@@ -2,34 +2,35 @@
 
 ## 1. Design Principles
 
-- **Local-First Independence**: Discovery, pairing, local file streaming, clipboard sync, and transfer history operate without cloud storage or mandatory user accounts.
-- **Zero Server File Persistence**: The signaling & relay server (`server.ts`) routes encrypted envelopes in memory only and never writes transferred files or camera frames to disk or database.
-- **Memory-Bounded Streaming**: Large files are sliced into 64 KiB–512 KiB chunks on read (`File.slice()` in Web, `InputStream.read()` in Android, `fs.read()` in Desktop) so RAM usage remains constant regardless of file size.
+- **Local-First & Zero Server Storage**: Peer discovery, pairing, file chunk streaming, clipboard sync, and transfer history operate without user accounts or cloud storage. Both `server.ts` and Desktop `--coordinator` route signed JSON envelopes in memory only.
+- **Memory-Bounded Pipelined Streaming**: Files are read in slices (`256 KiB` default, `64 KiB`–`1 MiB` configurable) via `File.slice()` (Web), `ContentResolver.openInputStream()` (Android), and `fs.readSync()` (Desktop) with `StreamingSha256` / incremental digests so RAM stays bounded on large transfers.
+- **Zero-Trust Identity Verification**: Every `ProtocolEnvelope` binds sender identity (`deviceId` prefix + SHA-256 SPKI fingerprint + IEEE P1363 ECDSA signature over sorted header+payload).
 
 ## 2. Layered Module Architecture
 
 ```
 +-------------------------------------------------------------------+
 |  UI & Interaction Layer                                           |
-|  - React Workspace (Web) / Jetpack Compose (Android) / SwiftUI    |
-|  - Nearby Device Radar · Drag-and-Drop · Gesture Stage            |
+|  - React Workspace (Web/PWA) · Jetpack Compose (Android) · CLI    |
+|  - Nearby Radar · Drag-and-Drop · OS Share Sheet · Gesture Stage  |
 +-------------------------------------------------------------------+
-|  Gesture Engine (100% Local CV)                                   |
-|  - MediaPipe HandLandmarker (21 landmarks)                        |
-|  - GestureInteractionStateMachine (Debounce + Hysteresis)         |
+|  Gesture Engine (100% On-Device CV)                               |
+|  - MediaPipe HandLandmarker (21 landmarks, local asset / WASM)    |
+|  - GestureInteractionStateMachine (Grab Latch + Throw Debounce)   |
 +-------------------------------------------------------------------+
-|  Security & Identity Layer                                        |
-|  - ECDSA P-256 Signing · ECDH P-256 Session Key Agreement         |
-|  - AES-256-GCM Chunk Encryption · 6-Digit SAS · SHA-256 Verify    |
+|  Security & Integrity Layer                                       |
+|  - Separated ECDSA P-256 Signing & ECDH P-256 Session Agreement   |
+|  - AES-256-GCM (12B IV + 16B Tag) · 6-Digit SAS · Whole SHA-256   |
 +-------------------------------------------------------------------+
-|  Adaptive Transfer & Discovery Coordinator                        |
-|  - Priority: Wi-Fi Direct -> LAN QUIC/TCP -> WebRTC -> WS Relay   |
-|  - Persistent Chunk Manifests (IndexedDB / Room)                  |
+|  Adaptive Offline & Relay Transport Layer                         |
+|  - Offline: Wi-Fi Direct / Framed Local TCP / LAN Coordinator WS  |
+|  - Browser Offline: BroadcastChannel & Serverless Direct WebRTC   |
+|  - Resumable Staging: IndexedDB Chunks · .kshare.part/.resume.json|
 +-------------------------------------------------------------------+
 ```
 
-## 3. Native Platform Boundaries
+## 3. Protocol Interoperability Matrix
 
-- **Web / Node Runtime**: Executes WebRTC DataChannels, WebSocket relay, Web Crypto API, IndexedDB, and MediaPipe WASM/WebGL natively in this workspace.
-- **Android (`/android`)**: Uses Android KeyStore, CameraX + MediaPipe Tasks Vision, NSD (`_kshare._tcp.`), BLE advertisements, and `WifiP2pManager`. Must be compiled externally with Android Studio / Gradle SDK 35.
-- **iOS/iPadOS & macOS/Windows/Linux**: Documented in `PLATFORM_COMPATIBILITY.md` and `BUILD_INSTRUCTIONS.md`; `/desktop/kshare-agent.ts` provides a runnable cross-platform desktop Node client.
+- **Signatures**: 64-byte IEEE P1363 (`r || s`) Base64 over UTF-8 canonical sorted JSON of header fields + `payload`.
+- **Encryption**: Raw 32-byte ECDH P-256 shared secret used directly as AES-256-GCM key; random 12-byte IV (`ivBase64`); Base64 ciphertext with 16-byte authentication tag appended (`ciphertext || tag16`).
+- **Framing over Local TCP**: `[4-byte uint32BE length][UTF-8 ProtocolEnvelope JSON]` shared identically by Desktop (`desktop/kshare-agent.ts`) and Android (`AdaptiveTransferEngine.kt`).
